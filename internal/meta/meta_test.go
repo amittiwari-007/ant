@@ -324,6 +324,36 @@ func TestLinks(t *testing.T) {
 	}
 }
 
+func TestSelfHasOneLink(t *testing.T) {
+	type folder struct {
+		ID       int64
+		ParentID *int64
+		Parent   *folder
+		Child    *folder
+	}
+
+	model := Of[folder]()
+	parent, child := model.Relations[0], model.Relations[1]
+	child.ExplicitHasOne = true
+	child.ForeignKey = model.field("ParentID")
+
+	link, err := child.Link()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if link.Target != model || link.BelongsTo || link.Local.Column != "id" ||
+		link.Foreign.Column != "parent_id" {
+		t.Errorf("folder.Child link = %+v", link)
+	}
+
+	parent.ExplicitHasOne = true
+
+	if _, err := parent.Link(); !errors.Is(err, errs.ErrNoForeignKey) {
+		t.Errorf("HasOne without a related-row foreign key = %v, want ErrNoForeignKey", err)
+	}
+}
+
 type post2 struct{ ID int64 }
 
 func TestKeyNormalizesAcrossTypes(t *testing.T) {
@@ -374,6 +404,26 @@ func TestNames(t *testing.T) {
 		"CreatedAt": "created_at",
 		"HTTPCode":  "http_code",
 		"Name":      "name",
+		// A plural initialism is one word, as Go writes it (#207).
+		"IDs":        "ids",
+		"MediaIDs":   "media_ids",
+		"URLs":       "urls",
+		"IDsByName":  "ids_by_name",
+		"UserIDs":    "user_ids",
+		"HTTPServer": "http_server",
+		"URLSet":     "url_set",
+		"HTTPSPort":  "https_port",
+		"APIKey":     "api_key",
+		// A version digit stays with its initialism.
+		"IPv4Address": "ipv4_address",
+		"IPv6":        "ipv6",
+		"OAuth2Token": "oauth2_token",
+		"OAuthToken":  "oauth_token",
+		"Int64Value":  "int64_value",
+		"Base64":      "base64",
+		"S3Bucket":    "s3_bucket",
+		"XCoordinate": "x_coordinate",
+		"Ünïcode":     "ünïcode",
 	} {
 		if got := ColumnName(in); got != want {
 			t.Errorf("ColumnName(%q) = %q, want %q", in, got, want)
@@ -387,12 +437,61 @@ func TestNames(t *testing.T) {
 		"Box":       "boxes",
 		"OrderItem": "order_items",
 		"Key":       "keys",
+		// A name that is already plural stays as it is (#207).
+		"JSONTags":    "json_tags",
+		"JSONTag":     "json_tags",
+		"Settings":    "settings",
+		"UserStats":   "user_stats",
+		"News":        "news",
+		"Status":      "statuses",
+		"Address":     "addresses",
+		"Bus":         "buses",
+		"Alias":       "aliases",
+		"IPv4Address": "ipv4_addresses",
 	} {
 		if got := TableName(in); got != want {
 			t.Errorf("TableName(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
+
+// Wrap is a generic model.
+type Wrap[T any] struct {
+	ID int64
+	V  T
+}
+
+// Pair is a generic model of two types.
+type Pair[A, B any] struct {
+	ID    int64
+	Left  A
+	Right B
+}
+
+// A generic model's table is named by its type and its type arguments, without
+// their import paths: Wrap[models.User] was wrap[example.com/app/models.user]s,
+// past PostgreSQL's 63 bytes (#207).
+func TestGenericModelNames(t *testing.T) {
+	for typ, want := range map[reflect.Type]string{
+		reflect.TypeFor[Wrap[string]]():             "wrap_strings",
+		reflect.TypeFor[Wrap[Wrap[int]]]():          "wrap_wrap_ints",
+		reflect.TypeFor[Wrap[*TestRow]]():           "wrap_test_rows",
+		reflect.TypeFor[Wrap[[]byte]]():             "wrap_uint8s",
+		reflect.TypeFor[Pair[string, TestRow]]():    "pair_string_test_rows",
+		reflect.TypeFor[Wrap[map[string]TestRow]](): "wrap_string_test_rows",
+	} {
+		if got := TableName(ModelName(typ)); got != want {
+			t.Errorf("table of %s = %q, want %q", typ, got, want)
+		}
+	}
+
+	if got := ModelName(reflect.TypeFor[TestRow]()); got != "TestRow" {
+		t.Errorf("ModelName(TestRow) = %q", got)
+	}
+}
+
+// TestRow is a plain type to instantiate generics with.
+type TestRow struct{ ID int64 }
 
 func TestTagKeepsExpressionsWhole(t *testing.T) {
 	type Row struct {

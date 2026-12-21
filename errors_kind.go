@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"net"
+	"strconv"
 
 	"github.com/skudra-go/ant/dialect"
 	"github.com/skudra-go/ant/internal/exec"
@@ -14,8 +16,7 @@ import (
 // FailedSQL returns the statement behind a query error, or "". Values are not in
 // it, only their placeholders, so it is safe for an internal log.
 func FailedSQL(err error) string {
-	var e *exec.Error
-	if errors.As(err, &e) {
+	if e, ok := errors.AsType[*exec.Error](err); ok {
 		return e.SQL
 	}
 
@@ -89,6 +90,31 @@ const (
 	KindCanceled
 )
 
+// String returns the kind's name, so a log line reads "kind=Invalid" and not
+// "kind=2". The name is the constant name without the Kind prefix, as a gRPC
+// status code prints. A number KindOf never returns keeps the number, so a
+// value that arrives from outside this file stays visible as ErrorKind(7).
+func (k ErrorKind) String() string {
+	switch k {
+	case KindInternal:
+		return "Internal"
+	case KindNotFound:
+		return "NotFound"
+	case KindInvalid:
+		return "Invalid"
+	case KindConflict:
+		return "Conflict"
+	case KindRetry:
+		return "Retry"
+	case KindUnavailable:
+		return "Unavailable"
+	case KindCanceled:
+		return "Canceled"
+	}
+
+	return "ErrorKind(" + strconv.Itoa(int(k)) + ")"
+}
+
 // KindOf returns the kind of err. It reads the driver's code where there is
 // one, and the sentinels ant returns itself. nil is KindInternal: there is no
 // error to act on.
@@ -132,8 +158,7 @@ func KindOf(err error) ErrorKind {
 		return KindInvalid
 	}
 
-	var invalid *ValidationError
-	if errors.As(err, &invalid) {
+	if _, ok := errors.AsType[*ValidationError](err); ok {
 		return KindInvalid
 	}
 
@@ -144,8 +169,7 @@ func KindOf(err error) ErrorKind {
 		return KindUnavailable
 	}
 
-	var netErr net.Error
-	if errors.As(err, &netErr) {
+	if _, ok := errors.AsType[net.Error](err); ok {
 		return KindUnavailable
 	}
 
@@ -183,4 +207,96 @@ func kindOfState(state string) ErrorKind {
 	}
 
 	return KindInternal
+}
+
+// SafeErrorText describes err for logs and traces without data the database
+// may quote in its own message. Driver errors for a duplicate key, a value too
+// long or a conversion failure embed the offending bound value, so copying
+// err.Error() into a log line or a span can leak a .Sensitive() column even
+// when the statement arguments are hidden (#424). The classified SQLSTATE and
+// error kind carry what an operator needs to act on; the statement itself is
+// logged separately with placeholders. Callers that explicitly opt into values
+// (LogValues, or the otel equivalent) may use err.Error() instead.
+func SafeErrorText(err error) string {
+	if err == nil {
+		return ""
+	}
+
+	if state := safeSQLState(SQLState(err)); state != "" {
+		return fmt.Sprintf("database error: SQLSTATE %s (%s)", state, kindLabel(KindOf(err)))
+	}
+
+	return "database error (" + kindLabel(KindOf(err)) + ")"
+}
+
+// safeSQLState accepts only the shape of a SQLSTATE code (2-5 uppercase
+// letters and digits). SQLSTATE is a fixed code, never free text; validating
+// it keeps a third-party driver's SQLState() method from injecting a message or
+// line breaks into a log record through the one dynamic fragment SafeErrorText
+// prints. An invalid value is dropped rather than rendered.
+func safeSQLState(state string) string {
+	if len(state) < 2 || len(state) > 5 {
+		return ""
+	}
+
+	for _, r := range state {
+		isDigit := r >= '0' && r <= '9'
+
+		isUpper := r >= 'A' && r <= 'Z'
+		if !isDigit && !isUpper {
+			return ""
+		}
+	}
+
+	return state
+}
+
+// kindLabel is the stable, value-free name SafeErrorText uses for a kind. It
+// stays separate from any String method so the rendered text is not tied to a
+// formatter change.
+func kindLabel(k ErrorKind) string {
+	switch k {
+	case KindNotFound:
+		return "not found"
+	case KindInvalid:
+		return "invalid"
+	case KindConflict:
+		return "conflict"
+	case KindRetry:
+		return "retryable"
+	case KindUnavailable:
+		return "unavailable"
+	case KindCanceled:
+		return "canceled"
+	default:
+		return "internal"
+	}
+}
+
+// ConstraintName returns the name of the constraint or unique index a write
+// broke: a unique, foreign key or check violation. A handler answers "email
+// already taken" by comparing it with the name the model gave the constraint,
+// such as users_email_key, instead of reading the driver's error. It is "" if
+// err is no violation, or the database does not name it: SQLite names no
+// unique or foreign key constraint, and ConstraintColumns gives a unique one's
+// columns there; a unique index on an expression is named. MySQL, MariaDB and
+// SQL Server give the name only in the message's English text, so on a server
+// whose messages are in another language it is "".
+//
+// The name is a schema detail, not a message for the client. Unlike the
+// driver's message, it never holds the row's values.
+func ConstraintName(err error) string {
+	v, _ := dialect.ViolationOf(err)
+
+	return v.Name
+}
+
+// ConstraintColumns returns the columns of a violated constraint where the
+// database lists them: the column a NOT NULL failure names on every database,
+// and the columns of a unique or primary key on SQLite, which gives no name.
+// It is nil otherwise.
+func ConstraintColumns(err error) []string {
+	v, _ := dialect.ViolationOf(err)
+
+	return v.Columns
 }

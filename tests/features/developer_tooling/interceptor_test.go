@@ -49,7 +49,16 @@ func TestInterceptor(t *testing.T) {
 				return err
 			}))
 
-			require.Len(t, rec.statements(), 1)
+			statements := rec.statements()
+			require.Len(t, statements, 3)
+
+			require.Equal(
+				t,
+				[]string{"BEGIN", statements[1], "COMMIT"},
+				statements,
+			)
+
+			require.Contains(t, statements[1], `SELECT`)
 		})
 
 		t.Run("outcomes report errors", func(t *testing.T) {
@@ -115,8 +124,14 @@ func TestSaveChangesStatements(t *testing.T) {
 		rec.reset()
 		require.NoError(t, session.SaveChanges(ctx))
 		require.Len(t, rec.statements(), 1)
-		require.Contains(t, rec.statements()[0], `"age"`)
-		require.NotContains(t, rec.statements()[0], `"name"`, "only the changed column")
+		require.Contains(t, rec.statements()[0], db.Dialect().Quote("age"))
+
+		require.NotContains(
+			t,
+			rec.statements()[0],
+			db.Dialect().Quote("name"),
+			"only the changed column",
+		)
 	})
 }
 
@@ -204,12 +219,12 @@ func TestSessionInterceptors(t *testing.T) {
 			}
 
 			require.NoError(t, a.Tx(ctx, count))
-			require.Len(t, first.statements(), 1, "%d shared", shared)
+			require.Len(t, first.statements(), 3, "%d shared", shared)
 			require.Empty(t, second.statements(), "%d shared", shared)
 
 			require.NoError(t, b.Tx(ctx, count))
-			require.Len(t, first.statements(), 1)
-			require.Len(t, second.statements(), 1)
+			require.Len(t, first.statements(), 3)
+			require.Len(t, second.statements(), 3)
 		}
 
 		// A per-request logger sees the whole request, not only its transactions,

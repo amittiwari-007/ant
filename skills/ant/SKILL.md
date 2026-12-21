@@ -86,8 +86,11 @@ adults, err := db.Users.
   `_ "github.com/microsoft/go-mssqldb"`.
 - Dialects: `postgres.Dialect`, `mysql.Dialect`, `mysql.MariaDB`, `sqlite.Dialect`,
   `sqlserver.Dialect`, from `github.com/skudra-go/ant/dialect/<name>`.
-- DSN settings that matter: MySQL and MariaDB need `parseTime=true`,
-  and `ant.Open` refuses a DSN without it. SQLite wants
+- DSN settings that matter: MySQL and MariaDB need `parseTime=true`
+  and a fixed UTC `loc`. Omit `loc` to use the driver's UTC default.
+  `ant.Open` refuses `loc=Local` even on a UTC host. It also refuses
+  locations with seasonal offsets, such as `loc=Europe%2FLondon`.
+  SQLite wants
   `_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_txlock=immediate`,
   and `ant.Open` refuses a DSN that does not set all three. The driver's
   `_busy_timeout` / `_timeout` shorthand is also accepted; empty values are not
@@ -117,10 +120,56 @@ Mistakes the compiler can't see, which return an error when the query runs:
 Calls that take columns of mixed types take `ant.FieldRef`, made with
 `ant.F(&Users.Name)`.
 
+A field pointer reaches inside an `ant.JSON[T]` column through its `V`, and names
+the value at its `json` keys, read as its Go type on every database: numbers and
+times compare and sort as numbers and times. It works in conditions, `Col`,
+`OrderBy`, `GroupBy`, aggregates, `Pluck` and `Into`; it is never written, so
+`Set`, `Inc`, `Omit`, `ant.F` and `Configure` refuse it with `ant.ErrJSONPath`.
+A missing key and a JSON null are both `NULL`; `ant.JSONHas` asks if the key is
+there. A type that writes its own JSON (a decimal, a uuid) is text: `Eq` and `In`
+work, `Gt`/`Lt`/`Between` are refused. `After` cannot order by such a probe; `Page`
+and `Chunk` can. A json key with `<`, `>`, `&` or a leading `-` is refused. An object, array or map inside is for the JSON conditions and `IsNull`;
+read a map's key with `ant.JSONText`:
+
+```go
+type Meta struct {
+	Address struct {
+		City string `json:"city"`
+	} `json:"address"`
+	Level int      `json:"level"`
+	Tags  []string `json:"tags"`
+}
+
+type Account struct {
+	ID   int64
+	Meta ant.JSON[Meta]
+}
+
+var Accounts = ant.Fields[Account]()
+
+// accounts is a Table[Account] field of the database struct.
+func vips(ctx context.Context, accounts *ant.Table[Account]) ([]string, error) {
+	return ant.Pluck(ctx, accounts.Where(
+		ant.Eq(&Accounts.Meta.V.Address.City, "Riga"),
+		ant.Gt(&Accounts.Meta.V.Level, 10),
+		ant.JSONContains(&Accounts.Meta.V.Tags, []string{"vip"}),
+		ant.JSONHasKey(&Accounts.Meta, "address"),
+		ant.JSONLength(&Accounts.Meta.V.Tags).Gt(0),
+	).OrderBy(&Accounts.Meta.V.Level), &Accounts.Meta.V.Address.City)
+}
+```
+
 ## Models
 
 - Table names are the struct name in snake case, plural: `OrderItem` is
-  `order_items`. Columns are snake case: `UserID` is `user_id`.
+  `order_items`. Columns are snake case: `UserID` is `user_id`, `MediaIDs` is
+  `media_ids`, `IPv4Address` is `ipv4_address`. A generic model drops the
+  packages of its type arguments: `Revision[models.Order]` is
+  `revision_orders`.
+  To prefix tables, pass `ant.WithNaming(ant.Naming{Table: func(_, defaultName string) string { return "tbl_" + defaultName }})`
+  to the first `ant.Open`. This maps `OrderItem` to `tbl_order_items`.
+  Both callbacks receive the Go name and its conventional database name.
+  For embedded fields, ant adds the embedded prefix after the column callback.
 - A field named `ID` is the primary key. A zero integer key means "generate one",
   and the database's key is copied back after an insert. A key of another type,
   such as `uuid.UUID` or `string`, is yours to fill: set it, generate it in
@@ -129,7 +178,9 @@ Calls that take columns of mixed types take `ant.FieldRef`, made with
   `ant.ErrZeroKey`. For keys that sort by time, even within one millisecond,
   generate with `ids.UUIDv7[uuid.UUID]` (package `ant/ids`): a `uuid.UUID` key
   is a `uuid` column, while a `string` key, such as one `ids.UUID` fills, is a
-  `text` column.
+  `text` column. An app's own base struct, embedded in every model, can carry
+  the generator in its own `Configure(b *ant.ModelBuilder[Entity])`: it runs on
+  each model that embeds it, before the model's own `Configure`.
 - `time.Time` fields named `CreatedAt` and `UpdatedAt` are maintained by ant, on any
   model. `ant.Base` is just `ID`, `CreatedAt` and `UpdatedAt`. A zero `UpdatedAt`,
   as in a struct decoded from a request body, is stamped on every save.
@@ -185,6 +236,10 @@ the same model (`Posts []Article` and `Edited []Article`) are `ErrNoForeignKey` 
 one sets `.ForeignKey`, because both would be guessed onto one key. A relation is not
 a column, so it can't go in `Where` or `OrderBy`.
 
+For a self-reference, use `HasOne(...).ForeignKey(...)` when the key is on the
+related row. Use `BelongsTo(...).ForeignKey(...)` when the key is on the owner
+such as a folder with `ParentID`.
+
 ## Queries
 
 A query is built from a table (`db.Users`) and runs at the call that takes `ctx`.
@@ -205,7 +260,10 @@ Builder methods never return errors; the terminal call returns everything collec
 Conditions: `ant.Eq`, `Ne`, `Gt`, `Gte`, `Lt`, `Lte`, `Between`, `In`, `NotIn`,
 `Like`, `ILike`, `IsNull`, `IsNotNull`, `EqCol` (column to column), `And`, `Or`, `Not`,
 `InTuples`, `AnyOf`. Several conditions in one `Where`, or several `Where` calls, are
-joined with `AND`. `ant.In(&Users.Age)` with no values matches nothing.
+joined with `AND`. `ant.In(&Users.Age)` with no values matches nothing. For a
+search box, use `ant.Contains(&Users.Name, term)` (or `StartsWith`, `EndsWith`, and
+`IContains` to ignore case), never `ant.Like(field, "%"+term+"%")`: `Contains`
+matches the term as written, while `Like` reads a `%` or `_` in it as a wildcard.
 
 NULL reads as Go: `ant.Eq(&Users.Bio, nil)` is `IS NULL`, and on a nullable column
 `ant.Ne(&Users.Bio, &x)`, `NotIn` and `ant.Not(ant.Eq(...))` with a value also match
@@ -221,6 +279,11 @@ on a plain one. Model money as `decimal.Decimal`. A comparison with a nil pointe
 matches nothing, as in SQL: only `Eq`, `Ne` and `In` turn nil into `IS NULL`.
 `ant.Inc(&Posts.Votes, 1)` on a `Votes *int` counts a NULL from 0, and
 `SumOf` over no rows returns the zero value (nil for a pointer field).
+
+The helpers named `Of` run a query: `ant.SumOf(ctx, q, &Orders.Total)`, and `AvgOf`,
+`MinOf`, `MaxOf` and `CountOf`, which counts the rows where the column is not NULL.
+`Sum`, `Avg`, `Min`, `Max` and `CountNonNull` are the expressions, for a projection or
+a `Having`.
 
 On PostgreSQL, `postgres.Match(&Posts.Title, "english", query)` converts a text
 column with `to_tsvector`, writing the configuration into the SQL, so an index on
@@ -316,9 +379,15 @@ err = db.Users.DeleteByID(ctx, alice.ID)
 wrote, err := db.Users.Upsert(ctx, alice, ant.OnConflict(&Users.Email))
 ```
 
+- An upsert leaves a soft-deleted row deleted; name `DeletedAt` in `DoUpdate` to bring
+  it back. `Merge` sees only the rows the model's queries see, and its `Delete` is a
+  soft delete for a model with `DeletedAt`.
+- `InsertFrom` and `Merge` need a `GenerateKey` key mapped, since one statement
+  inserts every row.
+
 - `Update` and `Delete` hang off a query, not the table: `db.Users.Where(...).Update`.
-  With no condition they return `ant.ErrNoCondition`; `db.Users.Unfiltered()` opts out
-  on purpose. One assignment per field: `Set` and `Inc` on the same field is an error.
+  With no condition they return `ant.ErrNoCondition`, as `Merge` does; `db.Users.AllRows()` opts out
+  on purpose, and keeps the model's filters, which `IgnoreFilters` lifts. One assignment per field: `Set` and `Inc` on the same field is an error.
 - `Insert` also inserts the new entities a struct points at, parents first, and fills
   in foreign keys. `InsertOnly` leaves relations alone. `InsertMany` is for
   thousands of rows.
@@ -329,11 +398,20 @@ wrote, err := db.Users.Upsert(ctx, alice, ant.OnConflict(&Users.Email))
   the relations, not the rest. Decoded into a tracked entity loaded with its posts,
   `"Posts": []` deletes them at `SaveChanges`.
 - Bulk `Update` and `Delete` run no hooks and don't change tracked structs.
+- Every write checks the model's rules (`b.Validate`) first and sends nothing if one
+  fails. `Update` checks the values given with `ant.Set`, but has no entity for the
+  `Validate` method. `UpdateMany` checks the columns it names and then runs `Validate`
+  on each entity, so give it whole ones. `ant.WithoutValidation(ctx)` opts out, for a
+  backfill, and keeps the hooks; `ant.WithoutHooks(ctx)` skips both.
 - `FirstOrCreate(ctx, entity, conds...)` reads or inserts, safely under races when
   the condition is on a unique column. In a transaction, a row another writer
   inserted first is read `FOR UPDATE`, so changing it next cannot deadlock.
 - Constraint errors are the same on every database: `ant.IsUniqueViolation(err)`,
-  `ant.IsForeignKeyViolation(err)`, `ant.IsRetryable(err)`.
+  `ant.IsForeignKeyViolation(err)`, `ant.IsRetryable(err)`. `ant.ConstraintName(err)`
+  says which constraint, such as `users_email_key`, so a handler can answer "email
+  already taken"; SQLite names no unique constraint, and `ant.ConstraintColumns(err)`
+  gives its columns there. Never show the driver's message to a client: it quotes
+  the row's values.
 - For a handler that maps errors to statuses, `ant.KindOf(err)` returns one of
   `ant.KindNotFound`, `ant.KindInvalid`, `ant.KindConflict`, `ant.KindRetry`,
   `ant.KindUnavailable`, `ant.KindCanceled` or `ant.KindInternal`, from the
@@ -349,6 +427,9 @@ case ant.KindCanceled: // the client stopped waiting
 default: // ant.KindInternal: log it as a server bug, 500
 }
 ```
+
+On MySQL and MariaDB, a lock wait timeout (1205) gives `ant.KindRetry`.
+`ant.IsRetryable` stays false, so `ant.Attempts` leaves the retry to the caller.
 
 ## Change tracking and sessions
 
@@ -383,8 +464,8 @@ err = session.SaveChanges(ctx)
   `ant.Attach`, `ant.MarkModified`, `ant.Remove` and `ant.TrackGraph` return
   `ant.ErrNoTracking`. `ant.WithTracking(true)` on `Open` makes the root track,
   for a script that does one thing at a time.
-- Close only the root from `Open`. A session needs no closing; closing it closes the
-  shared pool.
+- Close only the root from `Open`. A session or a transaction needs no closing, and
+  its `Close` does nothing.
 - `ant.Add(ctx, session, entity)` queues an insert and `ant.Remove(ctx, session, entity)` a
   delete, for the next `SaveChanges`.
 - **On a loaded relation, the slice is the truth.** Removing a post from
@@ -413,7 +494,9 @@ err = session.SaveChanges(ctx)
   `json:"-"`.
 - `SaveChanges` returns `ant.ErrConcurrency` when the row was deleted, or its
   version changed, since it was loaded. A version set on a loaded entity, such
-  as the one a client sent back, is the one checked.
+  as the one a client sent back, is the one checked. Global filters hold for its
+  updates and deletes too, so a key for a row the filter hides, such as another
+  tenant's, also gives `ErrConcurrency`, and an upsert's update skips that row.
 - Hooks are methods on the model: `BeforeInsert(ctx context.Context) error`,
   `AfterLoad`, `BeforeUpdate`, `BeforeDelete` and the rest. A query made in a hook
   must use the hook's `ctx`, or it fails with `ErrConcurrentUse`. That `ctx` is
@@ -447,19 +530,29 @@ err := db.Tx(ctx, func(tx *AppDB) error {
   transaction what it changes.
 - Options go after the function: `ant.Isolation(sql.LevelSerializable)`,
   `ant.ReadOnly()`, `ant.Attempts(3)` to rerun after a deadlock or serialization
-  failure.
+  failure. Before a rerun, an entity loaded before the transaction gets back the
+  values it had.
 - `ForUpdate()` on a query locks the rows it reads. SQL Server returns
   `ant.ErrUnsupported`, and so does SQLite, except in a writable transaction on a
   DSN with `_txlock=immediate`, which already holds the write lock. `Count`,
   `Exists` and the aggregates of a locked query run without the lock.
 - A transaction is one connection: use it from one goroutine at a time.
+- Interceptors see the whole top-level transaction: synthetic `BEGIN`, `COMMIT`
+  and `ROLLBACK` statements around its SQL, including a failed commit. Nested
+  transactions stay visible as their real savepoint statements. `UseTx` reports
+  only savepoints ant opens, not the outer transaction its caller owns.
+- A transaction another library began: `ant.UseTx(db, sqlTx)` joins a `*sql.Tx`,
+  and `ant.UseExecutor(db, handle)` joins a handle that only runs statements
+  (`ExecContext`, `QueryContext`), as frameworks give libraries in a transaction
+  callback. ant begins and commits nothing there; its owner ends it.
 
 ## Errors
 
-Match with `errors.Is` and `errors.As`, never by text. The common ones:
-`ErrNotFound`, `ErrMultipleRows`, `ErrNoCondition`, `ErrConcurrency`,
+Match with `errors.Is` and `errors.As`, never by text or `==`. The common ones:
+`ErrNotFound` (returned as a `*ant.NotFoundError` naming the model and key, such
+as `ant: not found: User 42`), `ErrMultipleRows`, `ErrNoCondition`, `ErrConcurrency`,
 `ErrConcurrentUse`, `ErrUnsupported` (the database can't do it; ant refuses before
-sending SQL), `ErrNotProbe`, `ErrWrongModel`, `ErrKeyType`, `ErrNoForeignKey`,
+sending SQL), `ErrNotProbe`, `ErrWrongModel`, `ErrJSONPath`, `ErrKeyType`, `ErrNoForeignKey`,
 `ErrPaging` (a page number or size below 1, or a negative `Limit` or `Offset`: a
 client's mistake when it comes from a request), `ErrCursor`, and `ErrQueryInEach`.
 `ant.FailedSQL(err)` returns the statement behind an error, without values. A table
@@ -504,8 +597,12 @@ migrations use the default names and types.
 What a database lacks, `diff` refuses with `schema.ErrUnsupported` and the reason. On
 MySQL and MariaDB a file that changes tables runs without a transaction (`diff` marks
 it `-- ant:no-transaction`): if it fails partway, finish it by hand and run
-`migrate repair`. On SQLite most column changes rebuild the table; that long file is
+`migrate baseline <version>`, or undo what ran and run `migrate repair` to run it again. On SQLite most column changes rebuild the table; that long file is
 expected.
+
+When adopting a SQLite database, `drift` treats an `INTEGER PRIMARY KEY` that
+aliases the rowid as non-nullable. A model that expects `AUTOINCREMENT` still
+reports `add identity` if the table has a plain rowid key.
 
 ```bash
 go run ./cmd/migrate diff add_bio   # writes migrations/versions/0002_add_bio.up.sql
@@ -521,6 +618,14 @@ pass it as `migrate.Config{DSN: appDSN}`. A non-empty `--dsn` wins, followed by
 and pgx they also show the server address. `up --dry-run` keeps its existing
 output. Call `migrate.Up(ctx, db, config)` at startup to use the application's
 existing connection.
+
+`up` gives up on a lock after 5 seconds in a transaction, and the migration rolls back:
+run it again, or pass `--lock-timeout 1m` (`0` for no limit). `diff` writes an index with
+`.Concurrently()` in a second file, and a new enum value the same change uses in a first
+one, so review every file it lists. A nullable column that becomes required needs a
+`.Default(...)` for its NULL rows, or the migration fails on them. Removing a value from
+a PostgreSQL enum rebuilds its type, and fails while a row holds the value: add an
+`UPDATE` above the rebuild.
 
 After changing a model, run `diff` and show the user the SQL; don't hand-write the
 migration it would generate. `db.EnsureCreated(ctx)` creates tables straight from the
@@ -544,6 +649,11 @@ func TestSignup(t *testing.T) {
 }
 ```
 
+Isolate also fails the test on a read that repeats more than 10 times (N+1) or a
+join of several one-to-many relations: load relations with `Include`, or pass
+`anttest.NoDiagnostics()` for a test that reads row by row on purpose. Each
+`ant.Session` counts by itself, so a test may send many requests.
+
 `anttest.NewFactory` builds valid entities, and `q.ToSQL()` returns a query's SQL
 without a database.
 
@@ -556,6 +666,11 @@ without a database.
 - Code inside `db.Tx` uses `tx`.
 - Names you weren't sure of were checked with `go doc` or the docs.
 - If the project uses antvet, run it: `go vet -vettool=$(which antvet) ./...`. It
-  catches wrong-model and non-probe pointers, wrong key types, and changes saved
-  through a context that did not load them. Install it with
-  `go install github.com/skudra-go/ant/tools/antvet/cmd/antvet@latest`.
+  catches wrong-model and non-probe pointers, wrong key types, and changes
+  saved through a context that did not load them. Add it to a module with
+  `go get -tool github.com/skudra-go/ant/tools/antvet/cmd/antvet@latest`
+  and run `go vet -vettool="$(go tool -n antvet)" ./...` (Go 1.24+), or install
+  it with
+  `go install github.com/skudra-go/ant/tools/antvet/cmd/antvet@latest`. A
+  project whose `.golangci.yml` enables `antvet` runs it with its `custom-gcl`
+  (`./custom-gcl run ./...`) instead.

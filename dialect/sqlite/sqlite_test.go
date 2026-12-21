@@ -2,14 +2,19 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/shopspring/decimal"
 	_ "modernc.org/sqlite"
 
 	"github.com/skudra-go/ant"
 	"github.com/skudra-go/ant/dialect"
+	"github.com/skudra-go/ant/qb"
 )
 
 // SQLite turns foreign keys off on every new connection, so a data source name
@@ -208,6 +213,178 @@ func TestBeginLocks(t *testing.T) {
 	} {
 		if got := d.BeginLocks(dsn); got != want {
 			t.Errorf("BeginLocks(%q) = %v, want %v", dsn, got, want)
+		}
+	}
+}
+
+// A decimal compared with an expression (a sum, a max, arithmetic) is cast to
+// NUMERIC, because the driver binds the decimal's string Value as TEXT and an
+// expression's result has no affinity to convert it (#384). Beside a plain
+// column the compare stays bare: the column's NUMERIC affinity converts it.
+func TestRenderDecimalComparedWithExpression(t *testing.T) {
+	items := &qb.TableRef{Name: "items"}
+	price := qb.Column{Table: items, Name: "price"}
+	ten := decimal.NewFromInt(10)
+
+	selectWhere := func(cond qb.Cond) qb.Statement {
+		return &qb.Select{
+			Columns: []qb.Selected{{Value: price}},
+			From:    qb.Source{Table: items},
+			Where:   []qb.Cond{cond},
+		}
+	}
+
+	sql, args, err := dialect.Render(
+		Dialect,
+		selectWhere(qb.Compare{
+			Left:    qb.Func{Name: "SUM", Args: []qb.Expr{price}},
+			Op:      qb.OpGt,
+			Right:   qb.Param{Value: ten},
+			Decimal: true,
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := `SELECT "items"."price" FROM "items" WHERE SUM("items"."price") > CAST(? AS NUMERIC)`
+	if sql != want {
+		t.Fatalf("got %s, want %s", sql, want)
+	}
+
+	if len(args) != 1 || !args[0].(decimal.Decimal).Equal(ten) {
+		t.Fatalf("args %v must hold the decimal", args)
+	}
+
+	sql, _, err = dialect.Render(
+		Dialect,
+		selectWhere(qb.Compare{
+			Left:    price,
+			Op:      qb.OpGt,
+			Right:   qb.Param{Value: ten},
+			Decimal: true,
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want = `SELECT "items"."price" FROM "items" WHERE "items"."price" > ?`
+	if sql != want {
+		t.Fatalf("got %s, want %s", sql, want)
+	}
+}
+
+// codeError is a driver error with SQLite's extended result code.
+type codeError struct {
+	code int
+	msg  string
+}
+
+func (e codeError) Error() string { return e.msg }
+func (e codeError) Code() int     { return e.code }
+
+// SQLite names a unique constraint only by its columns, and a CHECK with no
+// name only by its expression, which is no name (#302).
+func TestViolation(t *testing.T) {
+	cases := []struct {
+		err     codeError
+		name    string
+		columns string
+	}{
+		{
+			codeError{
+				2067,
+				"constraint failed: UNIQUE constraint failed: users.org, users.handle (2067)",
+			},
+			"",
+			"org,handle",
+		},
+		{codeError{1555, "UNIQUE constraint failed: users.id"}, "", "id"},
+		// A unique index on an expression is reported by its name.
+		{
+			codeError{
+				2067,
+				"constraint failed: UNIQUE constraint failed: index 'users_lower_email' (2067)",
+			},
+			"users_lower_email",
+			"",
+		},
+		{
+			codeError{1299, "constraint failed: NOT NULL constraint failed: users.nick (1299)"},
+			"",
+			"nick",
+		},
+		{
+			codeError{275, "constraint failed: CHECK constraint failed: users_age_check (275)"},
+			"users_age_check",
+			"",
+		},
+		{codeError{275, "constraint failed: CHECK constraint failed: age >= 0 (275)"}, "", ""},
+		{codeError{787, "constraint failed: FOREIGN KEY constraint failed (787)"}, "", ""},
+	}
+
+	for _, c := range cases {
+		got, ok := violation(c.err)
+		if !ok || got.Name != c.name || strings.Join(got.Columns, ",") != c.columns {
+			t.Errorf("%q: got %+v, %v", c.err.msg, got, ok)
+		}
+	}
+}
+
+// A NUMERIC column keeps a decimal as an 8-byte float, so one with more than
+// 15 significant digits is refused before it is stored rounded (#460). A whole
+// number in int64's range is stored as an integer, exactly.
+func TestDecimalsBindOnlyWhenExact(t *testing.T) {
+	for text, ok := range map[string]bool{
+		"12345678901234.123456789": false,
+		"1234567890123.45":         true,
+		"-0.000123456789012345":    true,
+		"0.0001234567890123456":    false,
+		"0.00012345678901234":      true,
+		"9223372036854775807":      true,
+		"92233720368547758070":     false,
+		"100.500000000000000000":   true,
+	} {
+		d := decimal.RequireFromString(text)
+
+		for _, v := range []any{
+			d,
+			&d,
+			decimal.NullDecimal{Decimal: d, Valid: true},
+			sql.Null[decimal.Decimal]{V: d, Valid: true},
+			&sql.Null[decimal.Decimal]{V: d, Valid: true},
+			sql.Null[*decimal.Decimal]{V: &d, Valid: true},
+			sql.Null[**decimal.Decimal]{V: new(&d), Valid: true},
+			sql.Null[any]{V: d, Valid: true},
+		} {
+			arg := dialect.Arg(Dialect, v)
+
+			valuer, isValuer := arg.(driver.Valuer)
+			if !isValuer {
+				t.Fatalf("%s: %T bound as %T", text, v, arg)
+			}
+
+			_, err := valuer.Value()
+
+			var rangeErr *dialect.RangeError
+			if refused := errors.As(err, &rangeErr); refused == ok {
+				t.Errorf("%s (%T): refused = %v, want %v (%v)", text, v, refused, !ok, err)
+			}
+		}
+	}
+}
+
+// A value with no decimal in it binds as it is.
+func TestNoDecimalToCheck(t *testing.T) {
+	for _, v := range []any{
+		sql.Null[decimal.Decimal]{},
+		sql.Null[*decimal.Decimal]{Valid: true},
+		(*decimal.Decimal)(nil),
+		sql.Null[int64]{V: 1, Valid: true},
+	} {
+		if got := dialect.Arg(Dialect, v); got != v {
+			t.Errorf("%T bound as %#v", v, got)
 		}
 	}
 }

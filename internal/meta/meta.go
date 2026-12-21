@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/skudra-go/ant/internal/errs"
@@ -61,7 +62,8 @@ type Field struct {
 	Named bool
 	// Prefix is what an embedded struct adds to the column name.
 	Prefix string
-	// Sensitive values stay out of logs, even with LogValues.
+	// Sensitive bound values stay out of logs, even with LogValues. A database
+	// error that quotes one is logged in full only with LogValues (decision 206).
 	Sensitive bool
 	// Generator makes a key for a new entity in Go.
 	Generator func(entity unsafe.Pointer)
@@ -70,6 +72,10 @@ type Field struct {
 	Equal func(a, b unsafe.Pointer) bool
 	// Storage is how migrations declare the column.
 	Storage Storage
+	// JSONPath is set on a field that names a value inside a JSON column, as
+	// &Users.Meta.V.Address.City does. Such a field is read and compared, never
+	// written; Column is the JSON column's.
+	JSONPath *JSONPath
 	// Indirect means a copy of the value can share memory with it, as a pointer
 	// or a slice does, so a snapshot copies what it refers to.
 	Indirect bool
@@ -78,6 +84,10 @@ type Field struct {
 	Comparer atomic.Pointer[func(a, b unsafe.Pointer) bool]
 
 	pointer func(unsafe.Pointer) any
+	// json is the value of an ant.JSON column, for resolving probes into it.
+	json *jsonRange
+	// jsonType means MySQL stores Type as json unless Storage names a type.
+	jsonType bool
 	// utc moves a scanned value of the field to UTC, nil if it holds no time.
 	utc func(unsafe.Pointer)
 	// read makes the Scanner the field is read through, nil for none (see
@@ -467,11 +477,13 @@ type Relation struct {
 	// struct it embeds, whose relations it inherits.
 	Declarer reflect.Type
 
-	ForeignKey *Field // set by configuration, on either side
-	References *Field // set by configuration
-	OnDelete   Action
-	OnUpdate   Action
-	Pivot      *Pivot // set for many-to-many, by configuration
+	// ExplicitHasOne selects the target side when both models are the same.
+	ExplicitHasOne bool
+	ForeignKey     *Field // set by configuration, on either side
+	References     *Field // set by configuration
+	OnDelete       Action
+	OnUpdate       Action
+	Pivot          *Pivot // set for many-to-many, by configuration
 
 	// ConstraintName, NoForeignKey, and NoIndex shape what migrations declare.
 	ConstraintName string
@@ -554,11 +566,11 @@ func (r *Relation) resolve() (Link, error) {
 		}
 
 		if p.Local == "" {
-			p.Local = ColumnName(r.Owner.Type.Name()) + "_id"
+			p.Local = ColumnName(ModelName(r.Owner.Type)) + "_id"
 		}
 
 		if p.Foreign == "" {
-			p.Foreign = ColumnName(target.Type.Name()) + "_id"
+			p.Foreign = ColumnName(ModelName(target.Type)) + "_id"
 		}
 
 		// Checked once the defaults are in: a join table with no name joined
@@ -621,15 +633,17 @@ func (r *Relation) resolve() (Link, error) {
 		}, nil
 	}
 
+	selfHasOne := r.ExplicitHasOne && r.Owner == target
+
 	if fk := r.ForeignKey; fk != nil {
-		if r.Kind == One && r.Owner.Has(fk) {
+		if r.Kind == One && !selfHasOne && r.Owner.Has(fk) {
 			return parent(fk)
 		}
 
 		return child(fk)
 	}
 
-	if r.Kind == One {
+	if r.Kind == One && !selfHasOne {
 		if fk := r.Owner.field(r.Name + "ID"); fk != nil {
 			return parent(fk)
 		}
@@ -644,7 +658,7 @@ func (r *Relation) resolve() (Link, error) {
 	}
 
 	for _, owner := range owners {
-		if fk := target.field(owner.Name() + "ID"); fk != nil {
+		if fk := target.field(ModelName(owner) + "ID"); fk != nil {
 			if err := r.shared(target, fk, false); err != nil {
 				return Link{}, err
 			}
@@ -676,7 +690,7 @@ func (r *Relation) notFound(target *Model, owners []reflect.Type) error {
 	backs := make([]string, 0, len(owners))
 
 	for _, o := range owners {
-		backs = append(backs, name+"."+o.Name()+"ID")
+		backs = append(backs, name+"."+ModelName(o)+"ID")
 	}
 
 	looked := strings.Join(backs, " or ")
@@ -702,7 +716,8 @@ func (r *Relation) notFound(target *Model, owners []reflect.Type) error {
 
 	return fmt.Errorf(
 		"%w: %s.%s: looked for %s, and for a %s relation back to %s; "+
-			"name the %s field that holds the key in %s's Configure, as b.HasMany(&...%s).ForeignKey(&...Key)",
+			"name the %s field that holds the key in %s's Configure, as b.HasMany(&...%s).ForeignKey(&...Key), "+
+			`or for a many-to-many relation, use b.ManyToMany(&...%s).Through("table")`,
 		errs.ErrNoForeignKey,
 		owner,
 		r.Name,
@@ -711,6 +726,7 @@ func (r *Relation) notFound(target *Model, owners []reflect.Type) error {
 		owner,
 		name,
 		owner,
+		r.Name,
 		r.Name,
 	)
 }
@@ -962,10 +978,11 @@ type ForeignKey struct {
 	NoIndex  bool
 }
 
-// Rule is a validation of one field. Check returns an error for a bad value.
+// Rule is a validation of one field. Check is given a pointer to a value of the
+// field's type, in an entity or on its own, and returns an error for a bad one.
 type Rule struct {
 	Field *Field
-	Check func(entity unsafe.Pointer) error
+	Check func(value unsafe.Pointer) error
 }
 
 // Validators returns the model's field rules.
@@ -1009,6 +1026,10 @@ type Filter struct {
 
 // SoftDeleteFilter names the built-in filter of a soft-deleted model.
 const SoftDeleteFilter = "ant.soft_delete"
+
+// DiscriminatorFilter names the built-in filter of a model that shares its table
+// by a discriminator.
+const DiscriminatorFilter = "ant.discriminator"
 
 // DeletedAt is the type of a soft delete field. A model with one is deleted by
 // setting it, and queries skip rows where it is set. In JSON it is null for a
@@ -1061,7 +1082,7 @@ func (d *DeletedAt) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
-	*d = DeletedAt{Null: sql.Null[time.Time]{V: at, Valid: true}}
+	*d = DeletedAt{V: at, Valid: true}
 
 	return nil
 }
@@ -1097,6 +1118,41 @@ func (t *UnixTime) Scan(src any) error {
 
 	if seconds.Int64 != 0 {
 		t.Time = time.Unix(seconds.Int64, 0).UTC()
+	}
+
+	return nil
+}
+
+// UnixMilli is a time stored as milliseconds since 1970, for a schema that keeps
+// integers and needs order within a second. On CreatedAt and UpdatedAt, it is
+// maintained like a time.Time. The zero time is stored as 0, as with UnixTime.
+type UnixMilli struct {
+	time.Time
+}
+
+// ColumnType implements schema.Typed.
+func (UnixMilli) ColumnType(string) string { return "bigint" }
+
+// Value implements driver.Valuer.
+func (t UnixMilli) Value() (driver.Value, error) {
+	if t.IsZero() {
+		return int64(0), nil
+	}
+
+	return t.UnixMilli(), nil
+}
+
+// Scan implements sql.Scanner.
+func (t *UnixMilli) Scan(src any) error {
+	var millis sql.NullInt64
+	if err := millis.Scan(src); err != nil {
+		return err
+	}
+
+	t.Time = time.Time{}
+
+	if millis.Int64 != 0 {
+		t.Time = time.UnixMilli(millis.Int64).UTC()
 	}
 
 	return nil
@@ -1428,7 +1484,17 @@ func (m *Model) SetKey(fields ...*Field) {
 
 // Col returns the AST column for f.
 func (m *Model) Col(f *Field) qb.Column {
-	return qb.Column{Table: m.Table, Name: f.Column}
+	return qb.Column{Table: m.Table, Name: f.Column, JSON: f.storesJSON()}
+}
+
+// storesJSON reports whether migrations give f a json column on MySQL: by the
+// type it names, or else by its Go type.
+func (f *Field) storesJSON() bool {
+	if f.Storage.Type != "" {
+		return strings.EqualFold(f.Storage.Type, "json")
+	}
+
+	return f.jsonType
 }
 
 // ColumnOf returns the AST column for f as an expression, made once for the
@@ -1437,6 +1503,10 @@ func (m *Model) Col(f *Field) qb.Column {
 func (m *Model) ColumnOf(f *Field) qb.Expr {
 	if l := m.derived(); f.index < len(l.columns) && m.Fields[f.index] == f {
 		return l.columns[f.index]
+	}
+
+	if j := f.JSONPath; j != nil {
+		return qb.JSONValue{Doc: m.ColumnOf(j.Column), Path: j.Keys, As: j.As}
 	}
 
 	return m.Col(f)
@@ -1472,9 +1542,9 @@ func (m *Model) Column(name string) *Field { return m.columns[name] }
 
 // Rename applies naming functions to a model not yet used, keeping names set
 // explicitly. Nil functions keep the conventions.
-func (m *Model) Rename(table, column func(string) string) {
+func (m *Model) Rename(table, column func(goName, defaultName string) string) {
 	if table != nil {
-		m.Table.Name = table(m.Type.Name())
+		m.Table.Name = table(m.Type.Name(), m.Table.Name)
 	}
 
 	if column == nil {
@@ -1485,7 +1555,8 @@ func (m *Model) Rename(table, column func(string) string) {
 
 	for _, f := range m.Fields {
 		if !f.Named {
-			f.Column = f.Prefix + column(f.Short)
+			defaultName := strings.TrimPrefix(f.Column, f.Prefix)
+			f.Column = f.Prefix + column(f.Short, defaultName)
 		}
 
 		m.columns[f.Column] = f
@@ -1545,6 +1616,9 @@ type probe struct {
 	base  uintptr
 	end   uintptr // base plus the model's size, computed once at registration
 	model *Model
+	// json is set on a struct a pointer inside a JSON column of the model's
+	// probe points to, which the probe allocated (see jsonPointers).
+	json *jsonRange
 }
 
 // Probe returns the probe for T, allocating and registering it on first use.
@@ -1575,6 +1649,11 @@ func Probe[T any]() *T {
 		end:   uintptr(unsafe.Pointer(p)) + model.Type.Size(),
 		model: model,
 	})
+
+	for _, inner := range jsonPointers(model, unsafe.Pointer(p)) {
+		next = insertProbe(next, inner)
+	}
+
 	probes.Store(&next)
 
 	return p
@@ -1598,7 +1677,7 @@ func insertProbe(list []probe, add probe) []probe {
 // probeOf returns model's probe in list, or nil.
 func probeOf(list []probe, model *Model) unsafe.Pointer {
 	for _, existing := range list {
-		if existing.model == model {
+		if existing.model == model && existing.json == nil {
 			return existing.ptr
 		}
 	}
@@ -1611,6 +1690,8 @@ type Ref struct {
 	Model    *Model
 	Field    *Field
 	Relation *Relation
+	// Err says why a pointer into a JSON column's value names no value in it.
+	Err error
 }
 
 // Resolve identifies a probe field by address and type. The type is needed
@@ -1661,6 +1742,12 @@ func Resolve[V any](ptr *V) (Ref, bool) {
 
 	off := addr - p.base
 
+	if p.json != nil {
+		f, err := p.json.resolve(off, t)
+
+		return Ref{Model: p.model, Field: f, Err: err}, true
+	}
+
 	for _, f := range p.model.Fields {
 		if f.Offset == off && (f.Type == t || f.deletionTime(t)) {
 			return Ref{Model: p.model, Field: f}, true
@@ -1671,6 +1758,10 @@ func Resolve[V any](ptr *V) (Ref, bool) {
 		if r.Offset == off && r.Type == t {
 			return Ref{Model: p.model, Relation: r}, true
 		}
+	}
+
+	if f, ok, err := p.model.jsonIn(off, t); ok {
+		return Ref{Model: p.model, Field: f, Err: err}, true
 	}
 
 	return Ref{}, false
@@ -1714,7 +1805,7 @@ func ofType(t reflect.Type) *Model {
 func build(t reflect.Type) *Model {
 	m := &Model{
 		Type:    t,
-		Table:   &qb.TableRef{Name: TableName(t.Name())},
+		Table:   &qb.TableRef{Name: TableName(ModelName(t))},
 		columns: map[string]*Field{},
 	}
 	m.err = walk(m, t, 0, "", "", "")
@@ -1723,9 +1814,9 @@ func build(t reflect.Type) *Model {
 		m.columns[f.Column] = f
 
 		switch {
-		case (f.Type == timeType || f.Type == unixTimeType) && f.Short == "CreatedAt":
+		case stampType(f.Type) && f.Short == "CreatedAt":
 			m.Created = f
-		case (f.Type == timeType || f.Type == unixTimeType) && f.Short == "UpdatedAt":
+		case stampType(f.Type) && f.Short == "UpdatedAt":
 			m.Updated = f
 		case f.Type == deletedAtType:
 			m.SoftDelete = f
@@ -1798,7 +1889,16 @@ func signedInt(k reflect.Kind) bool {
 func walk(m *Model, t reflect.Type, offset uintptr, prefix, columnPrefix, jsonPrefix string) error {
 	for sf := range t.Fields() {
 		tag, tagErr := parseTag(sf.Tag.Get("ant"), sf.Name)
-		if !sf.IsExported() || tag.skip {
+
+		// An embedded struct promotes its exported fields even when its own type
+		// is unexported, so they are mapped as encoding/json maps them (#388).
+		// An embedded pointer to one is not skipped either, so fieldError refuses
+		// it as it does an exported one.
+		promotes := sf.Anonymous &&
+			(sf.Type.Kind() == reflect.Struct && !IsValue(sf.Type) ||
+				sf.Type.Kind() == reflect.Pointer && isModel(sf.Type.Elem()))
+
+		if !sf.IsExported() && !promotes || tag.skip {
 			continue
 		}
 
@@ -1901,6 +2001,7 @@ func walk(m *Model, t reflect.Type, offset uintptr, prefix, columnPrefix, jsonPr
 			Version:    tag.version,
 			Storage:    Storage{Default: tag.defaultSQL},
 			Indirect:   Indirect(sf.Type),
+			jsonType:   jsonColumn(sf.Type),
 			pointer:    pointerTo(sf.Type),
 			key:        keyReader(sf.Type),
 			intKey:     intKeyReader(sf.Type),
@@ -1909,6 +2010,17 @@ func walk(m *Model, t reflect.Type, offset uintptr, prefix, columnPrefix, jsonPr
 			read:       read,
 			driverOnly: read == nil && !sqlConverts(sf.Type),
 		})
+
+		if v, ok := jsonDocument(sf.Type); ok {
+			f := m.Fields[len(m.Fields)-1]
+			f.json = newJSONRange(f, v)
+		} else if sf.Type.Kind() == reflect.Pointer {
+			if v, ok := jsonDocument(sf.Type.Elem()); ok {
+				f := m.Fields[len(m.Fields)-1]
+				f.json = newJSONRange(f, v)
+				f.json.indirect = true
+			}
+		}
 	}
 
 	return nil
@@ -1968,6 +2080,7 @@ var (
 	timeType      = reflect.TypeFor[time.Time]()
 	deletedAtType = reflect.TypeFor[DeletedAt]()
 	unixTimeType  = reflect.TypeFor[UnixTime]()
+	unixMilliType = reflect.TypeFor[UnixMilli]()
 	scannerType   = reflect.TypeFor[sql.Scanner]()
 	valuerType    = reflect.TypeFor[driver.Valuer]()
 )
@@ -2207,20 +2320,18 @@ func unknownKey(key, field string) error {
 	return fmt.Errorf("unknown tag key %q; ant's tag keys are %s", key, tagKeys)
 }
 
-// ColumnName converts a Go field name to snake_case, keeping initialisms
-// together: UserID becomes user_id.
+// ColumnName converts a Go name to snake case. Words break where a lowercase
+// letter or digit meets an uppercase one (UserID is user_id), and where an
+// initialism meets the next word (HTTPCode is http_code). An initialism keeps
+// a plural s (IDs is ids, MediaIDs is media_ids) and a version letter before a
+// digit (IPv4Address is ipv4_address), as Go writes them; OAuth is one word.
 func ColumnName(name string) string {
 	var b strings.Builder
 
 	runes := []rune(name)
 	for i, r := range runes {
-		if i > 0 && unicode.IsUpper(r) {
-			prevLower := unicode.IsLower(runes[i-1])
-
-			nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
-			if prevLower || nextLower {
-				b.WriteByte('_')
-			}
+		if i > 0 && wordStarts(runes, i) {
+			b.WriteByte('_')
 		}
 
 		b.WriteRune(unicode.ToLower(r))
@@ -2229,15 +2340,77 @@ func ColumnName(name string) string {
 	return b.String()
 }
 
+// wordStarts reports whether a new word starts at runes[i].
+func wordStarts(runes []rune, i int) bool {
+	r, prev := runes[i], runes[i-1]
+	if !unicode.IsUpper(r) {
+		return false
+	}
+
+	if oauth(runes, i-1) {
+		return false
+	}
+
+	if unicode.IsLower(prev) || unicode.IsDigit(prev) {
+		return true
+	}
+
+	// An uppercase letter after another ends an initialism only if a
+	// lowercase word starts with it: HTTPCode.
+	if i+1 >= len(runes) || !unicode.IsLower(runes[i+1]) {
+		return false
+	}
+
+	var after rune
+
+	if i+2 < len(runes) {
+		after = runes[i+2]
+	}
+
+	switch {
+	// IDs, URLsByName: a plural s that ends the initialism.
+	case runes[i+1] == 's' && !unicode.IsLower(after):
+		return false
+	// IPv4: a version letter before a digit.
+	case unicode.IsDigit(after):
+		return false
+	}
+
+	return true
+}
+
+// oauth reports whether runes holds the word OAuth at i, which the rules
+// above would split as o_auth.
+func oauth(runes []rune, i int) bool {
+	const word = "OAuth"
+
+	if i+len(word) > len(runes) || string(runes[i:i+len(word)]) != word {
+		return false
+	}
+
+	end := i + len(word)
+
+	return (i == 0 || !unicode.IsUpper(runes[i-1])) &&
+		(end == len(runes) || !unicode.IsLower(runes[end]))
+}
+
 // TableName converts a type name to its conventional table name.
 func TableName(name string) string {
 	return plural(ColumnName(name))
 }
 
+// plural is the plural of a snake case name. One that ends in an s after a
+// consonant is taken as plural already (json_tags, settings, news); one in ss,
+// us, is, as or os is singular (address, status, alias) (#207).
 func plural(s string) string {
 	switch {
-	case strings.HasSuffix(s, "s"),
-		strings.HasSuffix(s, "x"),
+	case strings.HasSuffix(s, "s"):
+		if len(s) < 2 || strings.ContainsRune("suiao", rune(s[len(s)-2])) {
+			return s + "es"
+		}
+
+		return s
+	case strings.HasSuffix(s, "x"),
 		strings.HasSuffix(s, "ch"),
 		strings.HasSuffix(s, "sh"):
 		return s + "es"
@@ -2246,4 +2419,82 @@ func plural(s string) string {
 	}
 
 	return s + "s"
+}
+
+// stampType reports whether a CreatedAt or UpdatedAt field of type t is
+// maintained: a time.Time, or one stored as a Unix integer.
+func stampType(t reflect.Type) bool {
+	return t == timeType || t == unixTimeType || t == unixMilliType
+}
+
+// ModelName is the name ant derives a model's table and key columns from: its
+// type name, with a generic model's type arguments written as words after it,
+// without their packages. Wrap[models.User] is WrapUser, and Pair[string, int]
+// is PairStringInt (#207).
+func ModelName(t reflect.Type) string {
+	name := t.Name()
+
+	open := strings.IndexByte(name, '[')
+	if open < 0 {
+		return name
+	}
+
+	var b strings.Builder
+
+	b.WriteString(name[:open])
+
+	for _, word := range typeWords(name[open:]) {
+		r, size := utf8.DecodeRuneInString(word)
+		b.WriteRune(unicode.ToUpper(r))
+		b.WriteString(word[size:])
+	}
+
+	return b.String()
+}
+
+// typeWords returns the type names in a list of type arguments as reflect
+// spells them, such as [example.com/app/models.User,map[string]int]: each
+// name that is not a package path, a path segment or a type keyword.
+func typeWords(args string) []string {
+	var words []string
+
+	isWord := func(r rune) bool { return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r) }
+
+	for i := 0; i < len(args); {
+		r, size := utf8.DecodeRuneInString(args[i:])
+		if !isWord(r) {
+			i += size
+
+			continue
+		}
+
+		start := i
+
+		for i < len(args) {
+			r, size := utf8.DecodeRuneInString(args[i:])
+			if !isWord(r) {
+				break
+			}
+
+			i += size
+		}
+
+		word := args[start:i]
+
+		var next byte
+
+		if i < len(args) {
+			next = args[i]
+		}
+
+		switch {
+		// A package, a path segment, or part of a domain or module name.
+		case next == '.', next == '/', next == '-':
+		case word == "map", word == "chan", word == "func", word == "struct", word == "interface":
+		default:
+			words = append(words, word)
+		}
+	}
+
+	return words
 }

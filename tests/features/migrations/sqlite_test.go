@@ -1,6 +1,7 @@
 package migrations
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -77,6 +78,66 @@ func TestSQLiteRebuildsATable(t *testing.T) {
 		p.sql(
 			`INSERT INTO accounts (created_at, updated_at, display_name, email, age) VALUES (CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 'Bo', 'ada@example.com', 1)`,
 		)
+	})
+}
+
+// A rebuild makes the table again from the models, so a trigger or an index
+// made by hand would be gone, and drift would not see it. The file stops
+// before the old table is dropped, and keeps every row, until it drops them
+// first and makes them again after the rebuild (#470).
+func TestSQLiteRebuildKeepsWhatModelsDoNotDescribe(t *testing.T) {
+	eachSQLite(t, func(t *testing.T, p *project) {
+		must[V3DB](p, "diff", "start")
+		must[V3DB](p, "up")
+
+		p.sql(
+			`INSERT INTO accounts (created_at, updated_at, display_name, email, age) VALUES (CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 'Ada', 'ada@example.com', 36)`,
+		)
+
+		trigger := `CREATE TRIGGER accounts_ai AFTER INSERT ON accounts BEGIN UPDATE accounts SET display_name = upper(NEW.display_name) WHERE id = NEW.id; END`
+		p.sql(trigger)
+		p.sql(`CREATE INDEX accounts_name_lower ON accounts (lower(display_name))`)
+
+		must[V4DB](p, "diff", "emails_repeat")
+
+		out, err := run[V4DB](p, "up")
+		require.Error(t, err, out)
+		require.ErrorContains(t, err, "the rebuilt table would lose a trigger")
+		require.Equal(t, 1, scalar[int](p, "SELECT count(*) FROM accounts"))
+
+		require.Equal(
+			t,
+			2,
+			scalar[int](
+				p,
+				"SELECT count(*) FROM sqlite_master WHERE name IN ('accounts_ai', 'accounts_name_lower')",
+			),
+			"nothing was dropped",
+		)
+
+		// Dropped before the rebuild and made again after it, both stay.
+		text := p.read("versions/0002_emails_repeat.up.sql")
+		rebuild := strings.Index(text, "-- SQLite's ALTER TABLE cannot make this change")
+		require.Positive(t, rebuild)
+
+		p.write(
+			"versions/0002_emails_repeat.up.sql",
+			text[:rebuild]+"DROP TRIGGER accounts_ai;\nDROP INDEX accounts_name_lower;\n"+text[rebuild:]+
+				"\n"+trigger+";\nCREATE INDEX accounts_name_lower ON accounts (lower(display_name));\n",
+		)
+
+		must[V4DB](p, "up")
+
+		require.Equal(
+			t,
+			2,
+			scalar[int](
+				p,
+				"SELECT count(*) FROM sqlite_master WHERE name IN ('accounts_ai', 'accounts_name_lower')",
+			),
+		)
+
+		require.Equal(t, "Ada", scalar[string](p, "SELECT display_name FROM accounts"))
 	})
 }
 
@@ -178,6 +239,83 @@ func TestSQLiteAdoptsAHandMadeDatabase(t *testing.T) {
 			require.ErrorIs(t, err, migrate.ErrDrift)
 			require.Contains(t, out, "drop column accounts.hotfix")
 		})
+	})
+}
+
+type SQLiteCustomer struct {
+	ID int64
+}
+
+func (SQLiteCustomer) Configure(b *ant.ModelBuilder[SQLiteCustomer]) {
+	f := ant.Fields[SQLiteCustomer]()
+
+	b.Table("customers")
+	b.Key(&f.ID).NotGenerated()
+}
+
+type SQLiteCustomerDB struct {
+	ant.Context
+	Customers ant.Table[SQLiteCustomer]
+}
+
+func TestSQLiteDriftWithPragmaIndexListTable(t *testing.T) {
+	eachSQLite(t, func(t *testing.T, p *project) {
+		p.sql("CREATE TABLE customers (id INTEGER PRIMARY KEY)")
+		p.sql("CREATE TABLE pragma_index_list (note TEXT)")
+		p.config.Ignore = []string{"pragma_index_list"}
+
+		require.Contains(t, must[SQLiteCustomerDB](p, "drift"), "matches the models")
+	})
+}
+
+// Rebuilding a table cannot make its rowid take NULL, even if an older
+// snapshot marks the key as nullable.
+func TestSQLiteDriftWithOlderRowidSnapshot(t *testing.T) {
+	eachSQLite(t, func(t *testing.T, p *project) {
+		p.sql("CREATE TABLE customers (id INTEGER PRIMARY KEY)")
+
+		saved, err := ant.SchemaOf[SQLiteCustomerDB](p.target.Dialect)
+		require.NoError(t, err)
+
+		saved.Table(schema.Ref{Name: "customers"}).Column("id").Nullable = true
+		data, err := saved.Encode()
+		require.NoError(t, err)
+		p.write("versions/schema.snapshot.json", string(data))
+
+		require.Contains(t, must[SQLiteCustomerDB](p, "drift", "--sql"), "matches the snapshot")
+
+		t.Run("a broken view replaces the ignored table", func(t *testing.T) {
+			p.sql("DROP TABLE customers")
+			p.sql("CREATE VIEW customers AS SELECT id FROM gone")
+			p.config.Ignore = []string{"customers"}
+
+			out, err := run[SQLiteCustomerDB](p, "drift", "--sql")
+			require.NoError(t, err)
+			require.Contains(t, out, "matches the snapshot")
+		})
+	})
+}
+
+func TestSQLiteDriftPreservesNullablePrimaryKey(t *testing.T) {
+	eachSQLite(t, func(t *testing.T, p *project) {
+		p.sql("CREATE TABLE customers (id INTEGER PRIMARY KEY DESC)")
+		p.sql("INSERT INTO customers (id) VALUES (NULL)")
+		require.Equal(t, 1, scalar[int](p, "SELECT count(*) FROM customers WHERE id IS NULL"))
+
+		out, err := run[SQLiteCustomerDB](p, "drift")
+		require.ErrorIs(t, err, migrate.ErrDrift)
+		require.Contains(t, out, "change column customers.id: require a value")
+
+		// A saved nullable INTEGER key can describe an inline PRIMARY KEY DESC.
+		saved, err := ant.SchemaOf[SQLiteCustomerDB](p.target.Dialect)
+		require.NoError(t, err)
+
+		saved.Table(schema.Ref{Name: "customers"}).Column("id").Nullable = true
+		data, err := saved.Encode()
+		require.NoError(t, err)
+		p.write("versions/schema.snapshot.json", string(data))
+
+		require.Contains(t, must[SQLiteCustomerDB](p, "drift", "--sql"), "matches the snapshot")
 	})
 }
 

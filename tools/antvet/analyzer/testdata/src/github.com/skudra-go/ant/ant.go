@@ -9,18 +9,19 @@ import (
 
 type Cond struct{}
 
-func Fields[T any]() *T                           { return new(T) }
-func Eq[V comparable](field *V, v V) Cond         { return Cond{} }
-func Gt[V any](field *V, v V) Cond                { return Cond{} }
-func EqCol[V comparable](a, b *V) Cond            { return Cond{} }
-func AnyOf[V comparable](v V, fields ...*V) Cond  { return Cond{} }
-func NoneOf[V comparable](v V, fields ...*V) Cond { return Cond{} }
-func Exists(q any) Cond                           { return Cond{} }
-func Has[R any](rel *[]R, conds ...Cond) Cond     { return Cond{} }
-func And(c ...Cond) Cond                          { return Cond{} }
-func Or(c ...Cond) Cond                           { return Cond{} }
-func Not(c Cond) Cond                             { return Cond{} }
-func Past(field *time.Time) Cond                  { return Cond{} }
+func Fields[T any]() *T                                { return new(T) }
+func Eq[V comparable](field *V, v V) Cond              { return Cond{} }
+func Gt[V any](field *V, v V) Cond                     { return Cond{} }
+func Contains[V any, S ~string](field *V, text S) Cond { return Cond{} }
+func EqCol[V comparable](a, b *V) Cond                 { return Cond{} }
+func AnyOf[V comparable](v V, fields ...*V) Cond       { return Cond{} }
+func NoneOf[V comparable](v V, fields ...*V) Cond      { return Cond{} }
+func Exists(q any) Cond                                { return Cond{} }
+func Has[R any](rel *[]R, conds ...Cond) Cond          { return Cond{} }
+func And(c ...Cond) Cond                               { return Cond{} }
+func Or(c ...Cond) Cond                                { return Cond{} }
+func Not(c Cond) Cond                                  { return Cond{} }
+func Past(field *time.Time) Cond                       { return Cond{} }
 
 type Sub[V any] struct{}
 
@@ -175,3 +176,12 @@ func Begin[DB any](ctx context.Context, db *DB) (*DB, error)    { return db, nil
 func Attach[T any](ctx context.Context, h any, entity *T) error { return nil }
 func (q *Query[T]) First(ctx context.Context) (*T, error)       { return nil, nil }
 func (t *Table[T]) First(ctx context.Context) (*T, error)       { return nil, nil }
+
+// JSON is a JSON column; a probe reaches inside it through V.
+type JSON[V any] struct{ V V }
+
+func JSONText[V any](field *V, path ...string) Expr[string] { return Expr[string]{} }
+func JSONContains[V any](field *V, value any) Cond          { return Cond{} }
+func JSONHasKey[V any](field *V, key string) Cond           { return Cond{} }
+func JSONHas[V any](field *V) Cond                          { return Cond{} }
+func JSONLength[V any](field *V) Expr[int]                  { return Expr[int]{} }

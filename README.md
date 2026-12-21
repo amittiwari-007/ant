@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  A typed ORM for Go. Plain structs, compiler-checked queries, no code generation.
+  Type-safe queries like ent and sqlc, with plain Go structs and no code generation.
 </p>
 
 <p align="center">
@@ -19,6 +19,7 @@
 
 <p align="center">
   <a href="https://github.com/skudra-go/ant/actions/workflows/pr-ci.yml"><img src="https://github.com/skudra-go/ant/actions/workflows/pr-ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://codecov.io/gh/skudra-go/ant"><img src="https://codecov.io/gh/skudra-go/ant/graph/badge.svg" alt="Coverage"></a>
   <a href="https://pkg.go.dev/github.com/skudra-go/ant"><img src="https://pkg.go.dev/badge/github.com/skudra-go/ant.svg" alt="Go Reference"></a>
   <img src="https://img.shields.io/badge/go-1.27%2B-00ADD8" alt="Go 1.27+">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
@@ -26,7 +27,7 @@
 
 ---
 
-Columns are field pointers, not strings. Write `ant.Gt(&Users.Age, 18)` and the compiler checks both the column and the value. Rename a field and every query follows.
+ant gives Go compile-time checked columns without code generation. Columns are field pointers, not strings: write `ant.Gt(&Users.Age, 18)` and the compiler checks both the column and the value. Rename a field and every query follows.
 
 ```go
 type User struct {
@@ -62,6 +63,24 @@ adults[0].Age++
 err = session.SaveChanges(ctx) // writes only the columns that changed
 ```
 
+## What the compiler catches
+
+| Mistake | ant | GORM | Bun | ent | sqlc |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| Misspelled column, `agee` | ✅ | ❌ | ❌ | ✅ | ⚠️ |
+| `"18"` for an `int` | ✅ | ❌ | ❌ | ✅ | ✅ |
+| Misspelled relation, `Psots` | ✅ | ❌ | ❌ | ✅ | ⚠️ |
+| Column of another model | ⚠️ | ❌ | ❌ | ✅ | ⚠️ |
+| No code generation step | ✅ | ✅ | ✅ | – | – |
+
+✅ compile error &nbsp; ⚠️ caught by a separate step (`sqlc generate`, or `antvet` for ant) &nbsp; ❌ compiles, fails at run time &nbsp; – needs a generate step
+
+ant's ⚠️ is [antvet](tools/antvet), an analyzer that runs with `go vet`, as a golangci-lint plugin, in the editor through golangci-lint, and in CI with its GitHub Action, which marks each report on the pull request.
+
+Each cell was tested by compiling the mistake. GORM also has an optional [CLI](https://github.com/go-gorm/cli) that generates typed field helpers.
+
+Not every mistake is one the compiler can see. ant refuses a model it would misread when the program starts, fails a test that runs N+1 queries, stops an `UPDATE` with no condition, and fails CI when a struct changed with no migration. [Mistakes ant catches](https://skudra.net/mistakes-ant-catches) lists them all.
+
 ## See it
 
 https://github.com/user-attachments/assets/718a63de-dfe2-4749-a923-51e79dd53a2a
@@ -73,7 +92,7 @@ go get github.com/skudra-go/ant
 go get github.com/jackc/pgx/v5/stdlib  # or the driver for your database
 ```
 
-Requires Go 1.27 or later, for generic methods.
+Requires Go 1.27 or later. `Include(&Users.Posts)` has to know it loads a `[]Post`, so the method needs a type parameter of its own, and Go 1.27 is the first version to allow that. Without it, a typed chain needs generated code.
 
 ## Try it in a minute
 
@@ -164,55 +183,41 @@ users, err := client.User.Query().
 </tr>
 </table>
 
-### What the compiler catches
-
-| Mistake | ant | GORM | Bun | ent | sqlc |
-| --- | :---: | :---: | :---: | :---: | :---: |
-| Misspelled column, `agee` | ✅ | ❌ | ❌ | ✅ | ⚠️ |
-| `"18"` for an `int` | ✅ | ❌ | ❌ | ✅ | ✅ |
-| Misspelled relation, `Psots` | ✅ | ❌ | ❌ | ✅ | ⚠️ |
-| Column of another model | ⚠️ | ❌ | ❌ | ✅ | ⚠️ |
-| No code generation step | ✅ | ✅ | ✅ | – | – |
-
-✅ compile error &nbsp; ⚠️ caught by a separate step (`sqlc generate`, or `antvet` for ant) &nbsp; ❌ compiles, fails at run time &nbsp; – needs a generate step
-
-Each cell was tested by compiling the mistake. GORM also has an optional [CLI](https://github.com/go-gorm/cli) that generates typed field helpers.
-
 ## Performance
 
-[tools/compare](tools/compare) runs the same operations in each library against PostgreSQL 17 on one machine (Ryzen 5 3600, Docker on WSL2). Each number is the median of 10 runs, and each run repeats the operation hundreds to thousands of times. The database round trip is included, which is why small queries are close. Commits don't wait for the disk, so writes measure the library and not the drive. Plain SQL (a hand-written query and `Scan`, what sqlc generates) is the baseline. Lower is better; 🟢 is the best in each row, shared by any within 1%. Time per operation, in microseconds:
+[tools/compare](tools/compare) runs the same operations in each library against PostgreSQL 17 on one machine (Ryzen 5 3600, Docker on WSL2), with ant v0.8.0 on 2026-12-12. Each number is the median of 10 runs, and each run repeats the operation hundreds to thousands of times. The database round trip is included, which is why small queries are close. Commits don't wait for the disk, so writes measure the library and not the drive. Plain SQL (a hand-written query and `Scan`, what sqlc generates) is the baseline. Lower is better; 🟢 is the best in each row, shared by any within 1%. Time per operation, in microseconds:
 
 | µs per operation | ant | ant<br><sub>NoTracking</sub> | GORM | Bun | ent | | Plain SQL<br><sub>baseline</sub> |
 | --- | ---: | ---: | ---: | ---: | ---: | - | ---: |
-| Read 1000 rows | 2,075 | 🟢 **1,692** | 3,361 | 2,370 | 2,240 | | 1,692 |
-| Find one by key | 442 | 397 | 405 | 🟢 **384** | 398 | | 398 |
-| Filter, sort, 10 rows | 557 | 🟢 **539** | 568 | 🟢 **535** | 556 | | 535 |
-| 100 users, 500 posts | 2,238 | 🟢 **1,774** | 2,731 | 2,030 | 2,031 | | 1,581 |
-| Insert one | 410 | – | 420 | 1,112 | 🟢 **404** | | 392 |
-| Update one column | 🟢 **399** | – | 407 | 424 | 🟢 **402** | | 390 |
-| Load, edit, save | 🟢 **805** | – | 818 | 🟢 **812** | 1,869 | | 798 |
+| Read 1000 rows | 2,194 | 🟢 **1,903** | 3,383 | 2,456 | 2,439 | | 1,684 |
+| Find one by key | 433 | 422 | 439 | 🟢 **406** | 413 | | 405 |
+| Filter, sort, 10 rows | 611 | 🟢 **543** | 561 | 586 | 639 | | 581 |
+| 100 users, 500 posts | 2,722 | 2,405 | 3,383 | 2,459 | 🟢 **2,335** | | 1,631 |
+| Insert one | 🟢 **426** | – | 446 | 1,230 | 453 | | 415 |
+| Update one column | 🟢 **423** | – | 442 | 472 | 433 | | 415 |
+| Load, edit, save | 🟢 **891** | – | 902 | 918 | 2,055 | | 838 |
 
 What the numbers say:
 
 - Small queries cost about the same in every library.
-- Change tracking costs on large reads: 1000 rows take 1.2 times as long and twice the memory, because ant keeps a copy of each row to find changes. With `NoTracking`, ant is level with plain SQL here.
+- Change tracking costs on large reads: 1000 rows take about 15% longer and twice the memory, because ant keeps a copy of each row to find changes. With `NoTracking`, ant is the fastest library here, 13% over plain SQL.
 - With `NoTracking` where it applies, ant uses the least memory of the four libraries in every operation. [Benchmarks](https://skudra.net/reference/benchmarks) has the memory and allocation tables.
 - Bun's insert is slow by default (it prepares every insert as a new statement), and ent's update reads the row back. [tools/compare](tools/compare#reading-them) has the details.
 
 ## Features
 
-- [Queries](https://skudra.net/queries/conditions) the compiler checks: conditions, joins, projections, aggregates, subqueries, CTEs and window functions.
+- [Queries](https://skudra.net/queries/conditions) the compiler checks: conditions, joins, projections, aggregates, subqueries, CTEs, window functions, and values [inside a JSON column](https://skudra.net/queries/json).
 - [Relations](https://skudra.net/relations/loading): one-to-one, one-to-many and many-to-many, loaded in batches with `Include`. Nothing loads behind your back.
 - [Change tracking](https://skudra.net/tracking/save-changes): load, edit, call `SaveChanges`, and only the changed columns are written.
 - [Writes](https://skudra.net/writing/insert): whole graphs in one call, `Upsert`, `MERGE`, `COPY` and bulk updates, and a guard against an `UPDATE` or `DELETE` with no condition.
 - [Transactions](https://skudra.net/transactions) with savepoints, isolation levels, retries and read replicas.
-- [Lifecycle](https://skudra.net/lifecycle/soft-deletes): soft deletes, timestamps, tenant filters, hooks, validation and optimistic concurrency.
+- [Lifecycle](https://skudra.net/lifecycle/soft-deletes): soft deletes, timestamps, global filters (a tenant per request, say) that guard writes by key as well as reads, hooks, validation and optimistic concurrency.
 - [Migrations](https://skudra.net/migrations/overview): plain SQL that `diff` writes from your structs and `drift` checks against the database, with no down migrations and no lock-in.
-- [Tooling](https://skudra.net/tooling/diagnostics): N+1 warnings, `log/slog` logging, a `go vet` analyzer, metrics, OpenTelemetry, and test helpers in `anttest`.
+- [Tooling](https://skudra.net/tooling/diagnostics): tests that fail on N+1 queries, `log/slog` logging, a `go vet` analyzer, metrics, OpenTelemetry, and test helpers in `anttest`.
 
 ## In real code
 
-Four of the [example projects](https://skudra.net/examples) are much bigger than a demo, and each README writes down what didn't fit.
+Start a project from [starter](https://skudra.net/examples#starter), or see one program run on all five databases in [catalog](https://skudra.net/examples#catalog). Four more of the [example projects](https://skudra.net/examples) are much bigger than a demo, and each README writes down what didn't fit.
 
 - [listmonk](https://skudra.net/examples#listmonk): part of the data layer of listmonk, a newsletter manager in Go, ported to ant on the schema its own installer creates. Each ported query is checked against listmonk's SQL on the same rows.
 - [pagila](https://skudra.net/examples#pagila): ant adopted on the Pagila sample database. The models were written by hand and checked with `drift`, then `adopt` and `baseline` started the history without touching the data.
@@ -228,18 +233,30 @@ Four of the [example projects](https://skudra.net/examples) are much bigger than
 
 PostgreSQL gets every feature first. [Databases](https://skudra.net/reference/databases) lists what each one lacks and how ant handles the differences.
 
+## Stability
+
+From v0.9.0, the core query API (`Open`, `Session`, `Fields`, `Table` and `Query` with their conditions, ordering, paging, `Include` and `SaveChanges`) changes only by addition in every 0.x and 1.x release; a break waits for v2. A core name that gets a successor keeps working, marked `// Deprecated:`, until then, and a test fails if any of the [134 core declarations](tests/api/testdata/core.txt) disappears. [Decision 230](docs/decisions/230-the-core-query-api-changes-only-by-addition.md) has the details and what is out of scope. Every change is in the [release notes](https://github.com/skudra-go/ant/releases), and the [production checklist](https://skudra.net/production-checklist) covers what to set up before you ship.
+
+## When to pick something else
+
+- You can't move to Go 1.27 yet.
+- You want years of production use, plugins and answers online behind your library: GORM.
+- Your team thinks in SQL and wants to keep writing it: sqlc.
+- You want the compiler to catch a column of the wrong model too, and don't mind `go generate`: ent.
+
+[ant vs GORM, ent, Bun and sqlc](https://skudra.net/guides/ant-vs-gorm-ent-sqlc) compares them in full.
+
 ## What's missing
 
 - Migrations off PostgreSQL lack what each database lacks: MySQL and MariaDB cannot run a migration that changes tables in a transaction, SQLite rebuilds a table for most column changes, and [Databases](https://skudra.net/reference/databases) lists the rest.
-- The full test suite runs on PostgreSQL only. The other databases run a smaller one, so expect more rough edges there.
-- ant is pre-1.0, so the API can still change. Each release lists its breaking changes.
+- ant is pre-1.0. The core query API is frozen (see [Stability](#stability)); the rest can still change, and each release lists its breaking changes.
 
 The [roadmap](docs/ROADMAP.md) lists what's planned, and why some items were skipped.
 
 ## Learn more
 
 - [Documentation](https://skudra.net): guides, recipes and reference.
-- Guides: [migrating from GORM](https://skudra.net/guides/migrating-from-gorm), [ant vs GORM, ent, Bun and sqlc](https://skudra.net/guides/ant-vs-gorm-ent-sqlc), [type-safe SQL in Go](https://skudra.net/guides/type-safe-sql-in-go), [database migrations in Go](https://skudra.net/guides/migrations-in-go), [UUID primary keys](https://skudra.net/guides/uuid-primary-keys) and [using an existing database](https://skudra.net/guides/existing-database).
+- Guides: migrating from [GORM](https://skudra.net/guides/migrating-from-gorm), [ent](https://skudra.net/guides/migrating-from-ent), [sqlc](https://skudra.net/guides/migrating-from-sqlc), [Bun](https://skudra.net/guides/migrating-from-bun) and [sqlx](https://skudra.net/guides/migrating-from-sqlx), [ant vs GORM, ent, Bun and sqlc](https://skudra.net/guides/ant-vs-gorm-ent-sqlc), [type-safe SQL in Go](https://skudra.net/guides/type-safe-sql-in-go), [database migrations in Go](https://skudra.net/guides/migrations-in-go), [UUID primary keys](https://skudra.net/guides/uuid-primary-keys) and [using an existing database](https://skudra.net/guides/existing-database).
 - [Feature examples](tests/features/): a short test for every feature, edge cases included.
 - [Example projects](https://skudra.net/examples): from one file on SQLite to a port of a real application.
 - [Roadmap](docs/ROADMAP.md) and [design decisions](docs/decisions/README.md).

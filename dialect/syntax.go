@@ -36,6 +36,24 @@ const (
 	DistinctNullsOrder Feature = "NULLS FIRST or NULLS LAST against the default order in a SELECT DISTINCT"
 )
 
+// JSONStyle is how a database reads inside a JSON document.
+type JSONStyle int
+
+// The ways of reading inside a JSON document.
+const (
+	// JSONOperators is PostgreSQL's ->, ->>, ?, @> and jsonb functions.
+	JSONOperators JSONStyle = iota
+	// JSONMySQL is MySQL's JSON_EXTRACT, JSON_VALUE ... RETURNING and
+	// JSON_CONTAINS, from 8.0.21.
+	JSONMySQL
+	// JSONMariaDB is MariaDB's JSON_EXTRACT, JSON_VALUE and JSON_CONTAINS.
+	JSONMariaDB
+	// JSONSQLite is SQLite's json_extract, json_type and json_each.
+	JSONSQLite
+	// JSONSQLServer is SQL Server's JSON_VALUE, JSON_QUERY and OPENJSON.
+	JSONSQLServer
+)
+
 // Syntax says where a dialect's SQL differs from what Render writes, which is
 // PostgreSQL's. The zero value changes nothing, so a dialect states only its
 // differences.
@@ -85,6 +103,12 @@ type Syntax struct {
 	// a bare ? beside a DECIMAL, such as a sum, as DECIMAL(65,30): the result
 	// would come back with thirty zeros after the point.
 	CastIntegers bool
+	// CastNumeric writes a bound decimal compared with an expression (a sum, a
+	// max, arithmetic) as CAST(? AS NUMERIC), for a database that binds the
+	// decimal's string Value as TEXT: a column's NUMERIC affinity converts the
+	// text before comparing, but an expression's result has no affinity, and
+	// the database orders every number before every text value (SQLite).
+	CastNumeric bool
 	// GroupsBySelected names a GROUP BY expression's copy in the select list by
 	// its position in GROUP BY, and by its alias in HAVING and ORDER BY, for a
 	// database whose placeholders are not numbered, as MySQL's and MariaDB's are
@@ -141,6 +165,36 @@ type Syntax struct {
 	// UTCTimes binds times in UTC, for a database whose columns drop the zone, so
 	// that every stored time is on one clock.
 	UTCTimes bool
+	// Now, if set, is the current time as SQL, in the layout times are stored
+	// in, for a database whose CURRENT_TIMESTAMP compares wrongly with them.
+	// Empty is CURRENT_TIMESTAMP.
+	Now string
+	// TimeLayout, if set, binds a time as text in this layout, after UTCTimes
+	// has put it in UTC, for a database that stores a time as text and whose
+	// own date functions read only some layouts.
+	TimeLayout string
+	// DecimalDigits, if set, refuses to bind a decimal.Decimal with more
+	// significant digits than this, unless it is a whole number in int64's
+	// range, for a database that stores a decimal as a float and would round
+	// it with no error. The error is a *RangeError.
+	DecimalDigits int
+	// MaxRows, if set, is the most rows one VALUES list takes, which InsertMany
+	// keeps its batches to.
+	MaxRows int
+	// BareCollation writes a collation's name as it is, for a database that
+	// refuses a quoted one; a name of anything but letters, digits and
+	// underscores is then refused, since it would be SQL.
+	BareCollation bool
+	// LateErrors says a write that returns rows can fail while they are read, as
+	// MariaDB's RETURNING and SQL Server's OUTPUT do, rather than when the
+	// statement is sent. ant then keeps the statement with its rows, to name it
+	// in the error.
+	LateErrors bool
+	// SwapsGUIDs says the driver gives a UUID column's 16 bytes with the first
+	// three groups byte-reversed, as SQL Server stores a uniqueidentifier. ant
+	// then puts them in order for a type that keeps them as they come, such as
+	// uuid.UUID.
+	SwapsGUIDs bool
 	// PlainValues says the driver writes and reads only what database/sql
 	// converts, where pgx converts slices, maps and structs itself. Open then
 	// refuses a field of a type database/sql can't pass or fill, naming it,
@@ -151,7 +205,13 @@ type Syntax struct {
 	// EXPLAIN QUERY PLAN. The plan's text is in the last column of each row it
 	// returns. Empty is EXPLAIN.
 	Explain string
+	// Truncate is the command put before a table name to empty it, such as
+	// DELETE FROM for SQLite, which has no TRUNCATE TABLE statement. Empty is
+	// TRUNCATE TABLE.
+	Truncate string
 
+	// JSON is how the database reads inside a JSON document.
+	JSON JSONStyle
 	// Functions renames functions, such as LENGTH to LEN.
 	Functions map[string]string
 	// MaxParameters is the most bound values in one statement. The default is
@@ -165,6 +225,30 @@ type Syntax struct {
 	// an enum in a column type of its own, as MySQL's ENUM, or as a string with
 	// a check, so a value assigns to the column as it is.
 	NoEnumTypes bool
+	// BackslashEscapes says a backslash inside a quoted string escapes the next
+	// character, in both '...' and "...", as MySQL and MariaDB read strings
+	// under the default sql_mode. Under NO_BACKSLASH_ESCAPES a backslash is an
+	// ordinary character. The client cannot see sql_mode, so ant assumes the
+	// default and misreads a string that ends in a backslash there (#480).
+	BackslashEscapes bool
+	// EStringBackslashEscapes says a backslash inside an E'...' or e'...'
+	// string escapes the next character, as PostgreSQL reads them. A plain
+	// '...' keeps the standard reading, where a backslash is an ordinary
+	// character.
+	EStringBackslashEscapes bool
+	// BindInt8AsInt64 rewrites a Go int8 bound value (and a named type whose
+	// kind is int8) to int64 before the driver sees it. go-mssqldb encodes a
+	// one-byte int as an unsigned tinyint byte, so a negative value wraps
+	// (-5 becomes 251) even though ant maps int8 to a signed smallint column.
+	// int16 and wider encode with a signed width and are unaffected.
+	BindInt8AsInt64 bool
+	// TypedBytes binds a value whose Go type is bytes as what its column holds.
+	// go-mssqldb sends bytes as varbinary and a NULL of no type as nvarchar, and
+	// SQL Server reads varbinary put in an nvarchar column as UTF-16, so a
+	// json.RawMessage came back as other characters, and refuses nvarchar in a
+	// varbinary column, NULL or not (error 257). So text goes as a string, and a
+	// NULL for a binary column as a binary one.
+	TypedBytes bool
 }
 
 // Lacks reports whether the database is missing f.
@@ -186,6 +270,15 @@ func (s *Syntax) ExplainCommand() string {
 	}
 
 	return s.Explain + " "
+}
+
+// TruncateCommand returns the command put before a table name to empty it.
+func (s *Syntax) TruncateCommand() string {
+	if s.Truncate == "" {
+		return "TRUNCATE TABLE "
+	}
+
+	return s.Truncate + " "
 }
 
 // SavepointCommands returns the commands that take a savepoint's name. An empty
@@ -244,4 +337,47 @@ func StateOf(err error) string {
 	}
 
 	return ""
+}
+
+// Violation is what a driver's error says about the constraint a statement
+// broke, without the values the database may quote in its message: the
+// constraint's or unique index's name, and the columns where the database
+// lists them instead of a name, or for a NOT NULL failure.
+type Violation struct {
+	Name    string
+	Columns []string
+}
+
+var (
+	violationsMu sync.RWMutex
+	violations   []func(error) (Violation, bool)
+)
+
+// RegisterViolations adds a function that reads a driver's error for the
+// constraint it broke. A dialect calls it when imported, beside
+// RegisterErrors, which is what lets ant.ConstraintName work everywhere.
+func RegisterViolations(read func(error) (Violation, bool)) {
+	violationsMu.Lock()
+	defer violationsMu.Unlock()
+
+	violations = append(violations, read)
+}
+
+// ViolationOf returns what a registered dialect finds in err about the
+// constraint it broke. ok is false if no dialect recognizes err.
+func ViolationOf(err error) (v Violation, ok bool) {
+	if err == nil {
+		return Violation{}, false
+	}
+
+	violationsMu.RLock()
+	defer violationsMu.RUnlock()
+
+	for _, read := range violations {
+		if v, ok := read(err); ok {
+			return v, true
+		}
+	}
+
+	return Violation{}, false
 }

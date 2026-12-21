@@ -58,6 +58,8 @@ make deps                      # govulncheck, and a list of outdated dependencie
 
 make db-up DATABASES=postgres  # start PostgreSQL in Docker
 make test-pg                   # API tests and feature examples on PostgreSQL
+make cover                     # PostgreSQL and SQLite runs with coverage: coverage.txt and a per-package table (COVER_DATABASES adds more)
+make cover-modules             # coverage of the nested modules, each in its own coverage.txt
 make db-down                   # stop the databases and discard their data
 ```
 
@@ -67,7 +69,7 @@ Database tests run in parallel, eight at a time per package (`PARALLEL=8`). Each
 
 ## What a change needs
 
-- A test that fails without it. New features also get a short example under [`tests/features/`](tests/features/).
+- A test that fails without it, in the place [AGENTS.md](AGENTS.md#tests) names: an example under [`tests/features/`](tests/features/) for each new feature, and edge cases and what differs between databases under [`tests/conformance/`](tests/conformance/), in the folder of the same section.
 - If the exported API changes on purpose, rewrite the record with `go test ./tests/api -update` and say so in the pull request.
 - Design decisions go in [`docs/decisions/`](docs/decisions/README.md), a file each, and `go test ./tests/docs -update` rewrites their index.
 - A change to SQL, scanning, types, quoting, paging or transactions has to hold on all five databases. [`docs/databases.md`](docs/databases.md) lists what each one supports.
@@ -76,11 +78,11 @@ Database tests run in parallel, eight at a time per package (`PARALLEL=8`). Each
 
 ## Releases
 
-A tag `vX.Y.Z` on `main` releases ant: the release workflow drafts the GitHub release and asks the module proxy for the version. The nested modules are released with tags of their own, `contrib/otel/vX.Y.Z`, `tools/antvet/vX.Y.Z` and `tools/antfmt/vX.Y.Z`. A program that adds `contrib/otel` ignores its `replace` directive, so the ant it requires must be a release:
+A tag `vX.Y.Z` on `main` releases ant: the release workflow drafts the GitHub release, unless the tag came from publishing one on GitHub, and asks the module proxy for the version. The nested modules are released with tags of their own, `contrib/otel/vX.Y.Z`, `tools/antvet/vX.Y.Z` and `tools/antfmt/vX.Y.Z`. A program that adds `contrib/otel` ignores its `replace` directive, so the ant it requires must be a release:
 
 1. Tag and push ant's `vX.Y.Z`.
 2. In a pull request, set the `github.com/skudra-go/ant` require of `contrib/otel/go.mod` to `vX.Y.Z` (the `replace` stays, for working in this repository), and run its tests.
-3. Once that is merged, tag and push `contrib/otel/vX.Y.Z` on it. The workflow refuses a nested tag whose `go.mod` requires a version that is not a release. `tools/antvet` and `tools/antfmt` do not import ant, so they can be tagged at once.
+3. Once that is merged, tag and push `contrib/otel/vX.Y.Z` on it. The workflow refuses a nested tag whose `go.mod` requires a version that is not a release. `tools/antvet` and `tools/antfmt` do not import ant, so they can be tagged at once. A `tools/antvet/vX.Y.Z` tag is also what users pin antvet's GitHub Action (`skudra-go/ant/tools/antvet@tools/antvet/vX.Y.Z`) and golangci-lint plugin to.
 
 ## Conduct and security
 

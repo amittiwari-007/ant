@@ -11,6 +11,13 @@ import (
 	"github.com/skudra-go/ant/internal/meta"
 )
 
+// Row is the subset of *sql.Rows the scanner reads. It also accepts an
+// executor's rows wrapper that reports an error arriving while rows are read.
+type Row interface {
+	Scan(dest ...any) error
+	Columns() ([]string, error)
+}
+
 // For returns a function that scans the current row into a *T. A value type
 // such as int takes the single result column. A struct takes columns by name:
 // columns with no field are ignored, and fields with no column are left alone.
@@ -18,30 +25,42 @@ import (
 // from each table, and taking the last would give the row the other's id.
 // A time is held in UTC, whatever zone the driver decoded it in, and a type
 // database/sql cannot fill by itself is read as meta.ReaderFor says.
-func For[T any](rows *sql.Rows) (func(*T) error, error) { return reader[T](rows, nil) }
+func For[T any](rows Row) (func(*T) error, error) { return reader[T](rows, nil) }
 
 // Projected is For for a projection's result: a NULL into a field that zero
 // says to read as its zero value leaves that field zero, where database/sql
 // would refuse it. An aggregate over no rows, or a column of an outer join's
 // side with no row, gives one in ordinary use.
 func Projected[T any](
-	rows *sql.Rows,
+	rows Row,
 	zero func(*meta.Field) bool,
 ) (func(*T) error, error) {
 	return reader[T](rows, zero)
 }
 
-func reader[T any](rows *sql.Rows, zero func(*meta.Field) bool) (func(*T) error, error) {
+func reader[T any](rows Row, zero func(*meta.Field) bool) (func(*T) error, error) {
 	if meta.IsValue(reflect.TypeFor[T]()) {
 		utc := meta.InUTC(reflect.TypeFor[T]())
 		read := meta.ReaderFor(reflect.TypeFor[T]())
 
+		// Reuse one one-element argument slice across rows: passing a single
+		// value to the variadic Scan through an interface builds a fresh []any
+		// per row, which the allocation budget counts. Scan reads the values
+		// synchronously, so the slice is safe to reuse (as the struct path does).
+		arg := make([]any, 1)
+
 		switch {
 		case utc == nil && read == nil:
-			return func(dst *T) error { return rows.Scan(dst) }, nil
+			return func(dst *T) error {
+				arg[0] = dst
+
+				return rows.Scan(arg...)
+			}, nil
 		case read != nil:
 			return func(dst *T) error {
-				if err := rows.Scan(read(unsafe.Pointer(dst))); err != nil {
+				arg[0] = read(unsafe.Pointer(dst))
+
+				if err := rows.Scan(arg...); err != nil {
 					return err
 				}
 
@@ -54,7 +73,9 @@ func reader[T any](rows *sql.Rows, zero func(*meta.Field) bool) (func(*T) error,
 		}
 
 		return func(dst *T) error {
-			if err := rows.Scan(dst); err != nil {
+			arg[0] = dst
+
+			if err := rows.Scan(arg...); err != nil {
 				return err
 			}
 
@@ -138,7 +159,7 @@ func reader[T any](rows *sql.Rows, zero func(*meta.Field) bool) (func(*T) error,
 		// Scanned first and moved after, so a NULL or a value no time comes
 		// from is refused by database/sql, as it is for any other field.
 		if err := rows.Scan(dest...); err != nil {
-			return err
+			return scanError(rows, model, fields, err)
 		}
 
 		for _, f := range times {
@@ -158,6 +179,9 @@ type zeroNull struct {
 	dst    any
 }
 
+// ScanTarget implements exec.Targeted.
+func (z *zeroNull) ScanTarget() any { return z.dst }
+
 // Scan implements sql.Scanner.
 func (z *zeroNull) Scan(src any) error {
 	if src == nil {
@@ -172,3 +196,74 @@ func (z *zeroNull) Scan(src any) error {
 
 	return sql.ConvertAssign(driver.ScanContext{}, z.dst, src)
 }
+
+// scanError names the model and field a failed scan met NULL in, when the
+// field's type cannot hold one, and the fix: database/sql's message names only a
+// column, and words the failure by the field's type. The row is read again into
+// plain values to find the column, which database/sql allows on the current row.
+// Any other failure, such as text into an int, is returned as it is. The
+// original error stays wrapped, so errors.Is and errors.As still reach it.
+func scanError(rows Row, model *meta.Model, fields []*meta.Field, err error) error {
+	values := make([]any, len(fields))
+	dest := make([]any, len(fields))
+
+	for i := range values {
+		dest[i] = &values[i]
+	}
+
+	if rows.Scan(dest...) != nil {
+		return err
+	}
+
+	for i, f := range fields {
+		if f == nil || values[i] != nil || holdsNull(f.Type) {
+			continue
+		}
+
+		return &scanColumnError{
+			model:  model.Type.Name(),
+			field:  f.Name,
+			column: f.Column,
+			typ:    f.Type,
+			err:    err,
+		}
+	}
+
+	return err
+}
+
+// holdsNull reports whether a value of t can be given NULL: a pointer, a map, a
+// slice or an interface, or a type whose pointer scans itself.
+func holdsNull(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface:
+		return true
+	}
+
+	return reflect.PointerTo(t).Implements(reflect.TypeFor[sql.Scanner]())
+}
+
+// scanColumnError wraps a scan failure with the model, field and column the
+// NULL could not be read into, and the fix.
+type scanColumnError struct {
+	model  string
+	field  string
+	column string
+	typ    reflect.Type
+	err    error
+}
+
+func (e *scanColumnError) Error() string {
+	return fmt.Sprintf(
+		"ant: %s.%s is NULL in the database but the field is a %s: make it *%s or sql.Null[%s]: %v",
+		e.model,
+		e.field,
+		e.typ,
+		e.typ,
+		e.typ,
+		e.err,
+	)
+}
+
+// Unwrap returns the original scan error.
+func (e *scanColumnError) Unwrap() error { return e.err }

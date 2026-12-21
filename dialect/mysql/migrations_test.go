@@ -6,6 +6,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/skudra-go/ant/dialect"
 	"github.com/skudra-go/ant/schema"
 )
 
@@ -46,6 +47,52 @@ func TestSplit(t *testing.T) {
 	require.Equal(t, "SELECT 1", got[3])
 }
 
+// A dump's version comment is a statement where the server runs it. One it skips
+// is not, as the server answers it with error 1065, and neither is a plain
+// comment, or a version comment in a string or in a line comment.
+func TestSplitVersionComments(t *testing.T) {
+	const (
+		neither = 0
+		my      = 1
+		maria   = 2
+		both    = my | maria
+	)
+
+	for statement, want := range map[string]int{
+		"/*! SELECT 1 */":                                  both,
+		"/*!50001 SELECT 1 */":                             both,
+		"/*!50699 SELECT 1 */":                             both,
+		"/*!50700 SELECT 1 */":                             my,
+		"/*!80013 SELECT 1 */":                             my,
+		"/*!99999 SELECT 1 */":                             neither,
+		"/*!100100 SELECT 1 */":                            maria,
+		"/*!999999 SELECT 1 */":                            neither,
+		"/*M! SELECT 1 */":                                 maria,
+		"/*M!50701 SELECT 1 */":                            maria,
+		"/*M!100100 SELECT 1 */":                           maria,
+		"/*M!999999\\- enable the sandbox */":              neither,
+		"/*!50001 */":                                      neither,
+		"/* SELECT 1 */":                                   neither,
+		"-- /*!50001 SELECT 1 */":                          neither,
+		"/*!50001 CREATE*/ /*!50001 VIEW v AS SELECT 1 */": both,
+		"SELECT '/*!999999 x*/'":                           both,
+	} {
+		for flag, of := range map[int]dialect.Dialect{my: Dialect, maria: MariaDB} {
+			d := migrations(t, of)
+
+			got := d.Runner.Split(d, statement+";\nSELECT 2;")
+
+			if want&flag == 0 {
+				require.Len(t, got, 1, "%s: %s", d.Name, statement)
+
+				continue
+			}
+
+			require.Equal(t, []string{statement, "SELECT 2"}, got, d.Name)
+		}
+	}
+}
+
 // A statement that changes a table commits the transaction it runs in, but a
 // temporary table's, and a row's change, do not.
 func TestImplicitCommit(t *testing.T) {
@@ -63,6 +110,8 @@ func TestImplicitCommit(t *testing.T) {
 		"-- CREATE TABLE\nDELETE FROM t":       false,
 		"SET FOREIGN_KEY_CHECKS = 0":           false,
 		"TRUNCATE TABLE t":                     true,
+		"/*!50001 CREATE VIEW v AS SELECT 1*/": true,
+		"/*!50001 SET sql_notes = 0*/":         false,
 		"CREATE PROCEDURE p() BEGIN SELECT 1;": true,
 	} {
 		require.Equal(t, want, d.Runner.ImplicitCommit(d, statement), statement)
@@ -203,6 +252,25 @@ func TestCreateTable(t *testing.T) {
 	}
 }
 
+// Only a bare timestamp default takes the column's fractional precision (#566).
+func TestTimestampDefaultPrecision(t *testing.T) {
+	d := migrations(t, Dialect)
+	model := people()
+	model.Tables[0].Columns = append(
+		model.Tables[0].Columns,
+		&schema.Column{Name: "created", Type: "datetime(6)", Default: "CURRENT_TIMESTAMP"},
+		&schema.Column{Name: "recorded", Type: "timestamp(3)", Default: "current_timestamp"},
+		&schema.Column{Name: "sent", Type: "datetime", Default: "CURRENT_TIMESTAMP"},
+		&schema.Column{Name: "updated", Type: "datetime(4)", Default: "NOW"},
+	)
+
+	out := script(t, d, nil, model)
+	require.Contains(t, out, "`created` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),")
+	require.Contains(t, out, "`recorded` timestamp(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),")
+	require.Contains(t, out, "`sent` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,")
+	require.Contains(t, out, "`updated` datetime(4) NOT NULL DEFAULT CURRENT_TIMESTAMP(4),")
+}
+
 // A file with only rows to change keeps its transaction, as nothing in it
 // commits.
 func TestDataKeepsTransaction(t *testing.T) {
@@ -296,6 +364,139 @@ func TestConstraints(t *testing.T) {
 	out = script(t, d, served(), to)
 	require.Contains(t, out, "DROP FOREIGN KEY")
 	require.NotContains(t, out, "DROP INDEX `pets_owner_id_fkey`")
+}
+
+// A foreign key takes a new name by being dropped and added again, as MySQL has
+// no RENAME CONSTRAINT for it, and it is not a check.
+func TestRenameForeignKey(t *testing.T) {
+	d := migrations(t, Dialect)
+
+	pets := func() *schema.Schema {
+		s := people()
+		s.Tables = append(s.Tables, &schema.Table{
+			Name: "pets",
+			Columns: []*schema.Column{
+				{Name: "id", Type: "bigint"},
+				{Name: "owner_id", Type: "bigint"},
+			},
+			PrimaryKey: &schema.Key{Name: "pets_pkey", Columns: []string{"id"}},
+			ForeignKeys: []*schema.ForeignKey{{
+				Name:       "pets_owner_id_fkey",
+				Columns:    []string{"owner_id"},
+				RefTable:   "people",
+				RefColumns: []string{"id"},
+			}},
+		})
+
+		return s
+	}
+
+	to := pets()
+	to.Tables[1].ForeignKeys[0].Name = "pets_owner_fkey"
+
+	out := script(t, d, pets(), to)
+	require.Contains(t, out, "ALTER TABLE `pets` DROP FOREIGN KEY `pets_owner_id_fkey`;")
+	require.Contains(t, out, "ADD CONSTRAINT `pets_owner_fkey` FOREIGN KEY")
+}
+
+// owned is a table whose owner_id points at people by the foreign key key, with
+// the indexes given.
+func owned(table, key string, indexes ...*schema.Index) *schema.Schema {
+	s := people()
+	s.Tables = append(s.Tables, &schema.Table{
+		Name: table,
+		Columns: []*schema.Column{
+			{Name: "id", Type: "bigint"},
+			{Name: "owner_id", Type: "bigint"},
+		},
+		PrimaryKey: &schema.Key{Name: table + "_pkey", Columns: []string{"id"}},
+		Indexes:    indexes,
+		ForeignKeys: []*schema.ForeignKey{{
+			Name:       key,
+			Columns:    []string{"owner_id"},
+			RefTable:   "people",
+			RefColumns: []string{"id"},
+		}},
+	})
+
+	return s
+}
+
+// A renamed table takes its foreign key's new name too: the diff renames the
+// table first, so the key is found under the table's new name.
+func TestRenameForeignKeyOfRenamedTable(t *testing.T) {
+	d := migrations(t, Dialect)
+
+	plan, err := schema.Diff(
+		owned("orders", "orders_owner_id_fkey"),
+		owned("purchases", "purchases_owner_id_fkey"),
+		"orders=purchases",
+	)
+	require.NoError(t, err)
+
+	schema.Backfill(d, plan)
+
+	out, err := schema.Script(d, plan)
+	require.NoError(t, err)
+
+	require.Contains(t, out, "RENAME TABLE `orders` TO `purchases`;")
+	require.Contains(t, out, "ALTER TABLE `purchases` DROP FOREIGN KEY `orders_owner_id_fkey`;")
+	require.Contains(t, out, "ADD CONSTRAINT `purchases_owner_id_fkey` FOREIGN KEY")
+}
+
+// MySQL makes an index for a foreign key that no index of the table serves, and
+// names it as the key. Renaming the key drops that index only when an index of
+// the table serves the new key, which then needs none of its own; and it must
+// come after the key is dropped, as MySQL refuses to drop an index a key uses.
+func TestRenameForeignKeyIndex(t *testing.T) {
+	d := migrations(t, Dialect)
+
+	serving := &schema.Index{
+		Name:  "pets_owner_id_idx",
+		Parts: []schema.IndexPart{{Column: "owner_id"}},
+	}
+
+	for _, tc := range []struct {
+		name     string
+		from, to *schema.Schema
+		drops    bool
+	}{
+		{
+			name:  "new key served",
+			from:  owned("pets", "pets_owner_id_fkey"),
+			to:    owned("pets", "pets_owner_fkey", serving),
+			drops: true,
+		},
+		{
+			name: "new key unserved",
+			from: owned("pets", "pets_owner_id_fkey"),
+			to:   owned("pets", "pets_owner_fkey"),
+		},
+		{
+			name: "old key served",
+			from: owned("pets", "pets_owner_id_fkey", serving),
+			to:   owned("pets", "pets_owner_fkey", serving),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := script(t, d, tc.from, tc.to)
+			require.Contains(t, out, "ADD CONSTRAINT `pets_owner_fkey` FOREIGN KEY")
+
+			if !tc.drops {
+				require.NotContains(t, out, "DROP INDEX `pets_owner_id_fkey`")
+
+				return
+			}
+
+			drop := strings.Index(out, "DROP FOREIGN KEY `pets_owner_id_fkey`")
+			index := strings.Index(out, "DROP INDEX `pets_owner_id_fkey` ON `pets`;")
+			add := strings.Index(out, "ADD CONSTRAINT `pets_owner_fkey`")
+
+			require.NotEqual(t, -1, index)
+			require.Less(t, drop, index)
+			require.Less(t, index, add)
+		})
+	}
 }
 
 // What MySQL or MariaDB cannot make is refused, and says what and why.

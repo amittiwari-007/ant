@@ -2,18 +2,20 @@
 id: 47
 title: "Hooks run inside the write"
 area: hooks
-status: active
+status: amended
 tags: [hooks, BeforeInsert, AfterInsert, Validate, Upsert, Observer, transaction, bulk]
 issues: []
 related: [63]
-changed_by: []
-code: [hooks.go, upsert.go, unit.go, tx.go]
+changed_by: [240]
+code: [lifecycle_hooks.go, write_upsert.go, track_unit.go, tx.go]
 tests: [tests/features/lifecycle/hooks_test.go, tests/features/lifecycle/validate_test.go, tests/features/writing/upsert_test.go, tests/concurrency/callbacks_test.go]
 ---
 
 # 47. Hooks run inside the write
 
 **In short:** Model hooks run inside the write's transaction so an After hook error rolls back; bulk operations skip them, Upsert runs insert hooks on either branch, Observers run after commit.
+
+> **Amended.** `InsertMany` and `UpdateMany` run `Validate`, and no other hook (decision 240).
 
 ## Decision
 

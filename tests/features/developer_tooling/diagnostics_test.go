@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"testing"
@@ -18,7 +19,8 @@ import (
 // DryRun runs real code in a transaction, shows every statement, and leaves
 // nothing behind.
 func TestDryRun(t *testing.T) {
-	fixture.RunTracked(t, func(t *testing.T, db *fixture.AppDB) {
+	fixture.Each(t, func(t *testing.T, target fixture.Target) {
+		db := fixture.Open[fixture.AppDB](t, target, ant.WithTracking(true))
 		ctx := t.Context()
 		statements, err := ant.DryRun(ctx, db, func(tx *fixture.AppDB) error {
 			return tx.Users.Insert(ctx, &fixture.User{Name: "Temp", Email: "temp@example.com"})
@@ -27,10 +29,21 @@ func TestDryRun(t *testing.T) {
 
 		// A save inside a transaction goes in a savepoint, so that a failed one
 		// leaves the transaction usable.
-		require.Len(t, statements, 3)
-		require.Equal(t, "SAVEPOINT ant_sp_1", statements[0].SQL)
-		require.Contains(t, statements[1].SQL, `INSERT INTO "users"`)
-		require.Equal(t, "RELEASE SAVEPOINT ant_sp_1", statements[2].SQL)
+		// SQL Server has no RELEASE: its savepoint just ends with the transaction.
+		if target.Name == "sqlserver" {
+			require.Len(t, statements, 2)
+			require.Equal(t, "SAVE TRANSACTION ant_sp_1", statements[0].SQL)
+		} else {
+			require.Len(t, statements, 3)
+			require.Equal(t, "SAVEPOINT ant_sp_1", statements[0].SQL)
+			require.Equal(t, "RELEASE SAVEPOINT ant_sp_1", statements[2].SQL)
+		}
+
+		require.Contains(
+			t,
+			statements[1].SQL,
+			"INSERT INTO "+target.Dialect.Quote("users"),
+		)
 
 		count, err := db.Users.Count(ctx)
 		require.NoError(t, err)
@@ -160,7 +173,13 @@ func TestDetailedErrors(t *testing.T) {
 			alice, _, _ := fixture.Seed(t, db)
 			err := db.Users.Insert(ctx, &fixture.User{Name: "Dup", Email: alice.Email})
 			require.True(t, ant.IsUniqueViolation(err), "the driver's error is still there")
-			require.Contains(t, ant.FailedSQL(err), `INSERT INTO "users"`)
+
+			require.Contains(
+				t,
+				ant.FailedSQL(err),
+				"INSERT INTO "+target.Dialect.Quote("users"),
+			)
+
 			require.NotContains(t, err.Error(), "INSERT", "not in the message unless asked")
 		})
 
@@ -266,5 +285,156 @@ func TestEvents(t *testing.T) {
 			require.Contains(t, log, "failed")
 			require.NoError(t, db.ClearTracked(ctx))
 		})
+	})
+}
+
+// The zero Diagnostics warns about N+1 reads past DefaultRepeatLimit, and a
+// negative RepeatLimit turns that off. Writes in a loop are not N+1 and never
+// count (#356).
+func TestDiagnosticsDefaults(t *testing.T) {
+	fixture.Each(t, func(t *testing.T, target fixture.Target) {
+		ctx := t.Context()
+
+		t.Run("the zero value warns past the default limit", func(t *testing.T) {
+			found := &alerts{}
+			db := fixture.Open[fixture.AppDB](
+				t,
+				target,
+				ant.WithDiagnostics(ant.Diagnostics{Alert: found.add}),
+			)
+			alice, _, _ := fixture.Seed(t, db)
+			scope := ant.Watch(ctx)
+
+			for range ant.DefaultRepeatLimit {
+				_, err := db.Users.Find(scope, alice.ID)
+				require.NoError(t, err)
+			}
+
+			require.Empty(t, found.kinds(), "at the limit")
+
+			_, err := db.Users.Find(scope, alice.ID)
+			require.NoError(t, err)
+			require.Equal(t, []string{"repeated"}, found.kinds(), "past it")
+			require.Contains(t, found.got[0].Message, "over 10 times")
+		})
+
+		t.Run("a negative limit is off", func(t *testing.T) {
+			found := &alerts{}
+			db := fixture.Open[fixture.AppDB](
+				t,
+				target,
+				ant.WithDiagnostics(ant.Diagnostics{RepeatLimit: -1, Alert: found.add}),
+			)
+			alice, err := db.Users.First(ctx)
+			require.NoError(t, err)
+
+			scope := ant.Watch(ctx)
+
+			for range 3 * ant.DefaultRepeatLimit {
+				_, err := db.Users.Find(scope, alice.ID)
+				require.NoError(t, err)
+			}
+
+			require.Empty(t, found.kinds())
+		})
+
+		t.Run("writes in a loop are not N+1", func(t *testing.T) {
+			found := &alerts{}
+			db := fixture.Open[fixture.AppDB](
+				t,
+				target,
+				ant.WithDiagnostics(ant.Diagnostics{RepeatLimit: 2, Alert: found.add}),
+			)
+
+			scope := ant.Watch(ctx)
+
+			for i := range 5 {
+				require.NoError(t, db.Users.Insert(scope, &fixture.User{
+					Name:  "loop",
+					Email: fmt.Sprintf("loop%d@example.com", i),
+				}))
+			}
+
+			require.Empty(t, found.kinds())
+		})
+	})
+}
+
+// Diagnose makes every statement of a context one scope, without Watch, which
+// suits a test: the whole test is the scope.
+func TestDiagnose(t *testing.T) {
+	fixture.Each(t, func(t *testing.T, target fixture.Target) {
+		ctx := t.Context()
+		db := fixture.Open[fixture.AppDB](t, target)
+		alice, _, _ := fixture.Seed(t, db)
+
+		found := &alerts{}
+		watched := ant.Diagnose(db, ant.Diagnostics{RepeatLimit: 2, Alert: found.add})
+
+		for range 3 {
+			_, err := watched.Users.Find(ctx, alice.ID)
+			require.NoError(t, err)
+		}
+
+		require.Equal(t, []string{"repeated"}, found.kinds())
+
+		for range 3 {
+			_, err := db.Users.Find(ctx, alice.ID)
+			require.NoError(t, err)
+		}
+
+		require.Len(t, found.kinds(), 1, "the context it came from does not count")
+
+		_, err := watched.Users.JoinMany(&Users.Posts).
+			JoinMany(&Users.Posts).
+			Select(func(*fixture.User, *fixture.Post, *fixture.Post) int { return 0 }).
+			All(ctx)
+		require.NoError(t, err)
+		require.Equal(t, []string{"repeated", "cartesian"}, found.kinds())
+	})
+}
+
+// A session is a unit of work, such as a request, so each one of a Diagnose
+// context is a scope of its own.
+func TestDiagnoseSession(t *testing.T) {
+	fixture.Each(t, func(t *testing.T, target fixture.Target) {
+		ctx := t.Context()
+		db := fixture.Open[fixture.AppDB](t, target)
+		alice, _, _ := fixture.Seed(t, db)
+
+		found := &alerts{}
+		watched := ant.Diagnose(db, ant.Diagnostics{RepeatLimit: 2, Alert: found.add})
+
+		read := func(db *fixture.AppDB, times int) {
+			t.Helper()
+
+			for range times {
+				_, err := db.Users.Where(ant.Eq(&Users.ID, alice.ID)).First(ctx)
+				require.NoError(t, err)
+			}
+		}
+
+		for range 5 {
+			read(ant.Session(watched), 2)
+		}
+
+		read(watched, 2)
+		require.Empty(t, found.kinds(), "no scope passed its limit")
+
+		// A loop within one session is still N+1, in a transaction of it too.
+		session := ant.Session(watched)
+		read(session, 2)
+
+		err := session.Tx(ctx, func(tx *fixture.AppDB) error {
+			read(tx, 1)
+
+			return nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, []string{"repeated"}, found.kinds())
+
+		// The sessions took nothing from the context they came from.
+		read(watched, 1)
+		require.Equal(t, []string{"repeated", "repeated"}, found.kinds())
 	})
 }

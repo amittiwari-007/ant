@@ -1,0 +1,51 @@
+# Codecov settings. CI uploads the profiles of each database under its
+# name (postgres, sqlite, mysql, mariadb, sqlserver) and one per nested module;
+# Codecov merges them for the commit.
+ignore:
+  - tools/compare
+  - internal/testdb
+  - "**/testdata"
+  - "tests/**"
+  - "**/*_test.go"
+
+coverage:
+  status:
+    # Informational for now: they report but never fail a PR. Drop the line to
+    # make them required later.
+    project:
+      default:
+        informational: true
+    patch:
+      default:
+        informational: true
+
+comment:
+  layout: "condensed_header, diff, flags"
+  require_changes: true
+
+flag_management:
+  default_rules:
+    carryforward: true
+  individual_flags:
+    - name: postgres
+      carryforward: true
+    - name: sqlite
+      carryforward: true
+    - name: mysql
+      carryforward: true
+    - name: mariadb
+      carryforward: true
+    - name: sqlserver
+      carryforward: true
+    - name: antvet
+      carryforward: true
+      paths:
+        - tools/antvet/
+    - name: antfmt
+      carryforward: true
+      paths:
+        - tools/antfmt/
+    - name: otel
+      carryforward: true
+      paths:
+        - contrib/otel/

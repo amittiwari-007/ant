@@ -1,5 +1,6 @@
 ant: const Added
 ant: const Cascade
+ant: const DefaultRepeatLimit
 ant: const Deleted
 ant: const Detached
 ant: const KindCanceled
@@ -14,6 +15,56 @@ ant: const NoAction
 ant: const Restrict
 ant: const SetNull
 ant: const Unchanged
+ant: field Alert.Kind string
+ant: field Alert.Message string
+ant: field Alert.SQL string
+ant: field Base.CreatedAt time.Time json:"createdAt"
+ant: field Base.ID int64 json:"id"
+ant: field Base.UpdatedAt time.Time json:"updatedAt"
+ant: field BulkRows.Columns []string
+ant: field BulkRows.Rows [][]any
+ant: field BulkRows.Schema string
+ant: field BulkRows.Table string
+ant: field Change.Changed []string
+ant: field Change.Entity any
+ant: field Change.Model string
+ant: field Change.State State
+ant: field ConcurrencyError.Key any
+ant: field ConcurrencyError.Model string
+ant: field CursorPage.Items []*T json:"items"
+ant: field CursorPage.Next string json:"next"
+ant: field Diagnostics.Alert func(ctx context.Context, a Alert)
+ant: field Diagnostics.Budget time.Duration
+ant: field Diagnostics.RepeatLimit int
+ant: field Events.SaveFailed func(ctx context.Context, err error)
+ant: field Events.Saved func(ctx context.Context, changes []Change)
+ant: field Events.Saving func(ctx context.Context, changes []Change)
+ant: field Events.StateChanged func(model string, entity any, from, to State)
+ant: field Events.Tracked func(model string, entity any)
+ant: field FieldConvention.Column string
+ant: field FieldConvention.Name string
+ant: field FieldConvention.Type reflect.Type
+ant: field Gob.V V
+ant: field GraphNode.Entity any
+ant: field GraphNode.HasKey bool
+ant: field GraphNode.Model string
+ant: field GraphNode.Parent any
+ant: field JSON.V V
+ant: field Naming.Column func(goName, defaultName string) string
+ant: field Naming.Table func(goName, defaultName string) string
+ant: field NotFoundError.Key any
+ant: field NotFoundError.Model string
+ant: field Observer.Deleted func(ctx context.Context, entity *T)
+ant: field Observer.Inserted func(ctx context.Context, entity *T)
+ant: field Observer.Updated func(ctx context.Context, entity *T)
+ant: field Page.Items []*T json:"items"
+ant: field Page.Number int json:"number"
+ant: field Page.Size int json:"size"
+ant: field Page.Total int64 json:"total"
+ant: field Retry.Attempts int
+ant: field ValidationError.Err error
+ant: field ValidationError.Field string
+ant: field ValidationError.Model string
 ant: func (b *ModelBuilder[E]) BelongsTo[R any](rel **R) *RelationBuilder
 ant: func (b *ModelBuilder[E]) Check(name, expr string)
 ant: func (b *ModelBuilder[E]) Column[V any](field *V) *ColumnBuilder
@@ -85,6 +136,8 @@ ant: func (e *ConcurrencyError) Error() string
 ant: func (e *ConcurrencyError) Unwrap() error
 ant: func (e *EntityEntry[T]) Changed() []string
 ant: func (e *EntityEntry[T]) State() State
+ant: func (e *NotFoundError) Error() string
+ant: func (e *NotFoundError) Unwrap() error
 ant: func (e *ValidationError) Error() string
 ant: func (e *ValidationError) Unwrap() error
 ant: func (e Expr[V]) Asc() Sort
@@ -195,6 +248,7 @@ ant: func (k *ForeignKeyBuilder) OnDelete(action Action) *ForeignKeyBuilder
 ant: func (k *ForeignKeyBuilder) OnUpdate(action Action) *ForeignKeyBuilder
 ant: func (k *ForeignKeyBuilder) References(fields ...FieldRef) *ForeignKeyBuilder
 ant: func (k *KeyBuilder) NotGenerated() *KeyBuilder
+ant: func (k ErrorKind) String() string
 ant: func (m *Merger[T]) Delete() *Merger[T]
 ant: func (m *Merger[T]) Exec(ctx context.Context) (int64, error)
 ant: func (m *Merger[T]) WhenMatched(set ...Assignment) *Merger[T]
@@ -221,6 +275,7 @@ ant: func (p *Projection[R]) ToSQL() (string, []any, error)
 ant: func (p *Projection[R]) ToSQLContext(ctx context.Context) (string, []any, error)
 ant: func (q *Query[T]) After(ctx context.Context, cursor string, size int) (*CursorPage[T], error)
 ant: func (q *Query[T]) All(ctx context.Context) ([]*T, error)
+ant: func (q *Query[T]) AllRows() *Query[T]
 ant: func (q *Query[T]) Check(ctx context.Context) error
 ant: func (q *Query[T]) Chunk(ctx context.Context, size int, f func([]*T) error) error
 ant: func (q *Query[T]) ChunkByKey(ctx context.Context, size int, f func([]*T) error) error
@@ -321,6 +376,7 @@ ant: func (s Sort) NullsFirst() Sort
 ant: func (s Sort) NullsLast() Sort
 ant: func (s Sub[V]) Expr() Expr[V]
 ant: func (t *Table[T]) All(ctx context.Context) ([]*T, error)
+ant: func (t *Table[T]) AllRows() *Query[T]
 ant: func (t *Table[T]) Column[V any](field *V) *Query[T]
 ant: func (t *Table[T]) Count(ctx context.Context) (int64, error)
 ant: func (t *Table[T]) CrossJoin[J any]() *Join2[T, J]
@@ -393,16 +449,22 @@ ant: func Clone[T any](entity *T) *T
 ant: func Coalesce[V any](field *V, fallback V) Expr[V]
 ant: func Col[V any](field *V) Expr[V]
 ant: func Collate[V any](field *V, collation string) Expr[V]
+ant: func ConstraintColumns(err error) []string
+ant: func ConstraintName(err error) string
+ant: func Contains[V any, S ~string](field *V, text S) Cond
 ant: func Count() Expr[int64]
 ant: func CountDistinct[V any](field *V) Expr[int64]
-ant: func CountOf[V any](field *V) Expr[int64]
+ant: func CountNonNull[V any](field *V) Expr[int64]
+ant: func CountOf[T, V any](ctx context.Context, q *Query[T], field *V) (int64, error)
 ant: func CountRelated[R any](rel *[]R, conds ...Cond) Expr[int64]
 ant: func CurrentTx(h Handle) *sql.Tx
 ant: func DatePart[V any](field *V, part string) Expr[float64]
 ant: func Dec[V, N any](field *V, n N) Assignment
 ant: func DenseRank() Expr[int64]
 ant: func Detach[T any](ctx context.Context, h Handle, entity *T) error
+ant: func Diagnose[DB any](db *DB, d Diagnostics) *DB
 ant: func DryRun[DB any](ctx context.Context, db *DB, fn func(tx *DB) error) ([]Statement, error)
+ant: func EndsWith[V any, S ~string](field *V, text S) Cond
 ant: func Entry[T any](ctx context.Context, h Handle, entity *T) (*EntityEntry[T], error)
 ant: func EqCol[V comparable](a, b *V) Cond
 ant: func Eq[V comparable](field *V, v V) Cond
@@ -422,7 +484,10 @@ ant: func Gte[V any](field *V, v V) Cond
 ant: func HasNone[R any](rel *[]R, conds ...Cond) Cond
 ant: func HasOne[R any](rel **R, conds ...Cond) Cond
 ant: func Has[R any](rel *[]R, conds ...Cond) Cond
+ant: func IContains[V any, S ~string](field *V, text S) Cond
+ant: func IEndsWith[V any, S ~string](field *V, text S) Cond
 ant: func ILike[V any, P ~string](field *V, pattern P) Cond
+ant: func IStartsWith[V any, S ~string](field *V, text S) Cond
 ant: func InSub[V any](field *V, sub Sub[V]) Cond
 ant: func InTuples(fields []FieldRef, tuples ...[]any) Cond
 ant: func InTx(ctx context.Context, h Handle) context.Context
@@ -440,6 +505,11 @@ ant: func IsNull[V any](field *V) Cond
 ant: func IsRetryable(err error) bool
 ant: func IsUniqueViolation(err error) bool
 ant: func Isolation(level sql.IsolationLevel) TxOption
+ant: func JSONContains[V any](field *V, value any) Cond
+ant: func JSONHasKey[V any](field *V, key string) Cond
+ant: func JSONHas[V any](field *V) Cond
+ant: func JSONLength[V any](field *V) Expr[int]
+ant: func JSONText[V any](field *V, path ...string) Expr[string]
 ant: func JoinLateral[T, J any](q *Query[T], sub *Query[J], on ...Cond) *Join2[T, J]
 ant: func JoinSub[T, J any](q *Query[T], sub *Query[J], on ...Cond) *Join2[T, J]
 ant: func KindOf(err error) ErrorKind
@@ -494,12 +564,14 @@ ant: func RowNumber() Expr[int64]
 ant: func SQLCond(text string, args ...any) Cond
 ant: func SQLState(err error) string
 ant: func SQL[V any](text string, args ...any) Expr[V]
+ant: func SafeErrorText(err error) string
 ant: func SchemaOf[DB any](d dialect.Dialect, options ...Option) (*schema.Schema, error)
 ant: func Session[DB any](db *DB, options ...Option) *DB
 ant: func SetExpr[V any](field *V, value Expr[V]) Assignment
 ant: func Set[V any](field *V, v V) Assignment
 ant: func SlowThreshold(d time.Duration) LogOption
 ant: func StartAt(n int64) SequenceOption
+ant: func StartsWith[V any, S ~string](field *V, text S) Cond
 ant: func SubExpr[V any](q Selectable, value Expr[V]) Sub[V]
 ant: func SubOf[V any](q Selectable, field *V) Sub[V]
 ant: func SumOf[T, V any](ctx context.Context, q *Query[T], field *V) (V, error)
@@ -515,6 +587,7 @@ ant: func Tracked[T any](ctx context.Context, h Handle) ([]*T, error)
 ant: func Unlink[T, R any](ctx context.Context, h Handle, owner *T, rel *[]R, targets ...*R) error
 ant: func Upper[V any](field *V) Expr[V]
 ant: func UseConn[DB any](db *DB, conn *sql.Conn) (*DB, error)
+ant: func UseExecutor[DB any](db *DB, e Executor) (*DB, error)
 ant: func UseTx[DB any](db *DB, tx *sql.Tx) (*DB, error)
 ant: func Values[T any](h Handle, rows ...T) *Query[T]
 ant: func Watch(ctx context.Context) context.Context
@@ -536,6 +609,7 @@ ant: func WithStrict() Option
 ant: func WithTracking(on bool) Option
 ant: func WithoutAutoTx() Option
 ant: func WithoutHooks(ctx context.Context) context.Context
+ant: func WithoutValidation(ctx context.Context) context.Context
 ant: func Wrap[DB any](d dialect.Dialect, pool *sql.DB, options ...Option) (*DB, error)
 ant: type Action
 ant: type AfterDeleter
@@ -564,6 +638,7 @@ ant: type Entity
 ant: type EntityEntry
 ant: type ErrorKind
 ant: type Events
+ant: type Executor
 ant: type Expr
 ant: type FieldConvention
 ant: type FieldRef
@@ -588,6 +663,7 @@ ant: type MixinConfigurer
 ant: type ModelBuilder
 ant: type ModelConvention
 ant: type Naming
+ant: type NotFoundError
 ant: type Number
 ant: type Observer
 ant: type Option
@@ -608,6 +684,7 @@ ant: type Statement
 ant: type Sub
 ant: type Table
 ant: type TxOption
+ant: type UnixMilli
 ant: type UnixTime
 ant: type ValidationError
 ant: type Validator
@@ -619,6 +696,7 @@ ant: var ErrCursor
 ant: var ErrCycle
 ant: var ErrIncludeInEach
 ant: var ErrIncludeInSubquery
+ant: var ErrJSONPath
 ant: var ErrKeyChanged
 ant: var ErrKeyType
 ant: var ErrMultipleRows
@@ -661,11 +739,14 @@ anttest: func (f *Factory[T]) Create(t testing.TB, table *ant.Table[T], override
 anttest: func (f *Factory[T]) CreateMany(t testing.TB, table *ant.Table[T], n int, overrides ...func(*T)) []*T
 anttest: func (f *Factory[T]) With(overrides ...func(*T)) *Factory[T]
 anttest: func (r *Recycled[T]) Get(t testing.TB) *T
-anttest: func Isolate[DB any](t testing.TB, db *DB) *DB
+anttest: func Diagnostics(d ant.Diagnostics) Option
+anttest: func Isolate[DB any](t testing.TB, db *DB, options ...Option) *DB
 anttest: func Load[DB any](t testing.TB, db *DB, fsys fs.FS, files ...string)
 anttest: func NewFactory[T any](make func(n int) *T) *Factory[T]
+anttest: func NoDiagnostics() Option
 anttest: func Recycle[T any](f *Factory[T], table *ant.Table[T]) *Recycled[T]
 anttest: type Factory
+anttest: type Option
 anttest: type Recycled
 dialect: const ConflictWhere
 dialect: const DateCast
@@ -674,6 +755,11 @@ dialect: const DefaultKeyword
 dialect: const DistinctNullsOrder
 dialect: const ExplainPlan
 dialect: const FullJoin
+dialect: const JSONMariaDB
+dialect: const JSONMySQL
+dialect: const JSONOperators
+dialect: const JSONSQLServer
+dialect: const JSONSQLite
 dialect: const LateralJoin
 dialect: const Merge
 dialect: const OnConflict
@@ -684,10 +770,13 @@ dialect: const ReturningUpdate
 dialect: const RowLocks
 dialect: const ShareLocks
 dialect: const SubqueryWith
+dialect: func (e *RangeError) Error() string
+dialect: func (e *RangeError) SQLState() string
 dialect: func (s *Syntax) ExplainCommand() string
 dialect: func (s *Syntax) Lacks(f Feature) bool
 dialect: func (s *Syntax) ParameterLimit() int
 dialect: func (s *Syntax) SavepointCommands() (save, rollback, release string)
+dialect: func (s *Syntax) TruncateCommand() string
 dialect: func AppendNumbered(dst []byte, prefix string, n int) []byte
 dialect: func AppendQuoteWith(dst []byte, ident, open, close string) []byte
 dialect: func Arg(d Dialect, v any) any
@@ -695,18 +784,23 @@ dialect: func Bind(d Dialect, query string, args []any) (string, []any, error)
 dialect: func Numbered(prefix string, n int) string
 dialect: func QuoteWith(ident, open, close string) string
 dialect: func RegisterErrors(state func(error) string)
+dialect: func RegisterViolations(read func(error) (Violation, bool))
 dialect: func Render(d Dialect, stmt qb.Statement) (string, []any, error)
 dialect: func StateOf(err error) string
 dialect: func Supports(d Dialect, f Feature) bool
 dialect: func SyntaxOf(d Dialect) *Syntax
+dialect: func ViolationOf(err error) (v Violation, ok bool)
 dialect: type Appender
 dialect: type BeginLocker
 dialect: type ChangedRowsOnly
 dialect: type DSNChecker
 dialect: type Dialect
 dialect: type Feature
+dialect: type JSONStyle
+dialect: type RangeError
 dialect: type Syntactic
 dialect: type Syntax
+dialect: type Violation
 dialect/postgres: func (Point) ColumnType(string) string
 dialect/postgres: func (Vector) ColumnType(string) string
 dialect/postgres: func (a *Array[V]) Scan(src any) error
@@ -758,12 +852,17 @@ metrics: func (m *Metrics) Before(ctx context.Context, _ *ant.Statement) (contex
 metrics: func (m *Metrics) ServeHTTP(w http.ResponseWriter, _ *http.Request)
 metrics: func (m *Metrics) Snapshot() []Sample
 metrics: func (m *Metrics) WritePrometheus(w io.Writer)
+metrics: func ByTable() Option
 metrics: func New() *Metrics
+metrics: func NewWith(options ...Option) *Metrics
 metrics: func Operation(text string) string
+metrics: func WithPool(pool *sql.DB) Option
 metrics: type Metrics
+metrics: type Option
 metrics: type Sample
 migrate: const Absorbed
 migrate: const Changed
+migrate: const DefaultLockTimeout
 migrate: const Done
 migrate: const Failed
 migrate: const Late
@@ -815,6 +914,14 @@ migrate: var ErrUnconfirmed
 qb: const CrossJoin
 qb: const FullJoin
 qb: const InnerJoin
+qb: const JSONBool
+qb: const JSONDocument
+qb: const JSONFloat
+qb: const JSONInteger
+qb: const JSONScalarText
+qb: const JSONText
+qb: const JSONTime
+qb: const JSONUnsigned
 qb: const LeftJoin
 qb: const NullsDefault
 qb: const NullsFirst
@@ -856,6 +963,11 @@ qb: type Func
 qb: type In
 qb: type Insert
 qb: type IsNull
+qb: type JSONContains
+qb: type JSONHasKey
+qb: type JSONLength
+qb: type JSONType
+qb: type JSONValue
 qb: type Join
 qb: type JoinKind
 qb: type Lazy
@@ -863,6 +975,7 @@ qb: type Lock
 qb: type Merge
 qb: type MergeAction
 qb: type Not
+qb: type Now
 qb: type NullsOrder
 qb: type Op
 qb: type Or
@@ -928,6 +1041,8 @@ schema: func (c DropSequence) String() string
 schema: func (c DropTable) String() string
 schema: func (c DropTable) Warning() string
 schema: func (c MoveTable) String() string
+schema: func (c RebuildEnum) String() string
+schema: func (c RebuildEnum) Warning() string
 schema: func (c RebuildTable) Copied(d *Dialect) (columns, values []string)
 schema: func (c RebuildTable) String() string
 schema: func (c RebuildTable) Warning() string
@@ -944,6 +1059,7 @@ schema: func (c Repartition) String() string
 schema: func (c Repartition) Warning() string
 schema: func (c SetColumnComment) String() string
 schema: func (c SetTableComment) String() string
+schema: func (d *Dialect) FillNull(table Ref, column, value string) string
 schema: func (d *Dialect) List(names []string) string
 schema: func (d *Dialect) Literal(value any) string
 schema: func (d *Dialect) MaxIdentifier() int
@@ -951,12 +1067,14 @@ schema: func (d *Dialect) Need(what string, parts ...Part) error
 schema: func (d *Dialect) Quote(name string) string
 schema: func (d *Dialect) Statements(c Change) ([]string, error)
 schema: func (d *Dialect) Table(ref Ref) string
+schema: func (d *Dialect) Warning(c Change) string
 schema: func (h Hint) Change() Change
 schema: func (h Hint) Flag() string
 schema: func (h Hint) String() string
 schema: func (p *Plan) Empty() bool
 schema: func (p *Plan) From() *Schema
 schema: func (p *Plan) Online() bool
+schema: func (p *Plan) Split(d *Dialect) ([]*Plan, error)
 schema: func (p *Plan) To() *Schema
 schema: func (p *Plan) Warnings() []string
 schema: func (r Ref) String() string
@@ -1016,6 +1134,7 @@ schema: type DropSequence
 schema: type DropTable
 schema: type Enum
 schema: type EnumColumn
+schema: type EnumUse
 schema: type ExternalType
 schema: type Facets
 schema: type Failure
@@ -1025,6 +1144,8 @@ schema: type Index
 schema: type IndexPart
 schema: type Inspector
 schema: type Key
+schema: type LockTimeouter
+schema: type LockWarner
 schema: type MoveTable
 schema: type Names
 schema: type Online
@@ -1033,6 +1154,7 @@ schema: type Partition
 schema: type Plan
 schema: type Provider
 schema: type Querier
+schema: type RebuildEnum
 schema: type RebuildTable
 schema: type Ref
 schema: type RemoveEnumValue

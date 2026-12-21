@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"reflect"
 	"slices"
 	"time"
 
@@ -16,8 +17,14 @@ import (
 
 // txState is an open transaction, shared by nested Tx calls.
 type txState struct {
-	tx   *sql.Tx
-	done bool
+	// tx is the transaction, which ant commits or rolls back, and run is what
+	// its statements run on: tx itself, or a handle from UseExecutor, which has
+	// no tx and which its owner ends.
+	tx           *sql.Tx
+	run          Executor
+	done         bool
+	interceptors []exec.Interceptor
+	detailed     bool
 	// lost is set when the database ended the transaction on its own, as a
 	// deadlock does on MySQL and SQL Server, which ant learns when returning to
 	// a savepoint fails. Statements on it are refused, since database/sql would
@@ -44,7 +51,10 @@ type txState struct {
 	// connection back. waited means ended has dealt with that rollback.
 	stopped chan struct{}
 	waited  bool
-	taken   *sql.Conn
+	// end is what the driver did with the transaction. The rollback for an
+	// ended context sets it too, so ended waits for stopped before reading it.
+	end   txEnd
+	taken *sql.Conn
 	// tracked lists the entries the transaction's operations began tracking,
 	// which a rollback forgets.
 	tracked []trackedRange
@@ -273,7 +283,7 @@ func (s *state) joined(ctx context.Context) *state {
 
 	c := *s
 	c.tx, c.streams, c.begun = b.tx, b.streams, nil
-	c.exec = exec.Wrap(b.exec, s.settings.interceptors, false, s.settings.detailed)
+	c.exec = exec.Wrap(b.exec, s.settings.running(false))
 
 	return &c
 }
@@ -293,7 +303,7 @@ func (r routed) ExecContext(ctx context.Context, query string, args ...any) (sql
 	return r.Executor.ExecContext(ctx, query, args...)
 }
 
-func (r routed) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+func (r routed) QueryContext(ctx context.Context, query string, args ...any) (exec.Rows, error) {
 	if b := boundOn(ctx, r.pool); b != nil {
 		return b.exec.QueryContext(ctx, query, args...)
 	}
@@ -309,11 +319,12 @@ func (t *txState) committed(ctx context.Context) {
 
 	settle(ctx, steps, track.Change.Keep)
 
-	for _, f := range t.pending {
+	pending := t.pending
+	t.pending = nil
+
+	for _, f := range pending {
 		f(ctx)
 	}
-
-	t.pending = nil
 }
 
 // settle runs each step's change, by tracker, in the order given. It writes to
@@ -393,9 +404,7 @@ func (s *state) child(t *txState) *state {
 
 	c.exec = exec.Wrap(
 		c.streams.guard(txExec{t, dialect.SyntaxOf(s.dialect).RetryEndsTx}),
-		s.settings.interceptors,
-		false,
-		s.settings.detailed,
+		s.settings.running(false),
 	)
 
 	c.tx = t
@@ -436,7 +445,13 @@ func (s *state) begin(ctx context.Context, o txOptions) (*txState, error) {
 		return nil, err
 	}
 
-	t := &txState{ctx: ctx, writeLocked: s.settings.beginLocks && !o.sql.ReadOnly}
+	t := &txState{
+		ctx:          ctx,
+		writeLocked:  s.settings.beginLocks && !o.sql.ReadOnly,
+		interceptors: s.settings.interceptors,
+		detailed:     s.settings.detailed,
+	}
+
 	on := s.starter()
 
 	if s.conn == nil {
@@ -448,20 +463,52 @@ func (s *state) begin(ctx context.Context, o txOptions) (*txState, error) {
 		t.taken, on = conn, conn
 	}
 
-	tx, err := on.BeginTx(context.WithoutCancel(ctx), &o.sql)
-	if err != nil {
-		t.giveBack()
+	var tx *sql.Tx
 
+	begun := false
+
+	defer func() {
+		if begun {
+			return
+		}
+
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+
+		t.giveBack()
+	}()
+
+	err := exec.Observe(
+		ctx,
+		t.interceptors,
+		t.detailed,
+		"BEGIN",
+		func(ctx context.Context) error {
+			var err error
+
+			tx, err = on.BeginTx(context.WithoutCancel(ctx), &o.sql)
+
+			return err
+		},
+	)
+	if err != nil {
 		return nil, err
 	}
 
-	t.tx = tx
+	begun = true
+	t.tx, t.run = tx, tx
 	t.stopped = make(chan struct{})
 
 	t.stop = context.AfterFunc(ctx, func() {
 		defer close(t.stopped)
 
-		_ = tx.Rollback()
+		unclaimed := context.WithValue(
+			context.WithoutCancel(ctx),
+			claimed{s.tracker},
+			(*track.Claim)(nil),
+		)
+		_ = t.rollbackNow(unclaimed)
 
 		t.giveBack()
 	})
@@ -469,17 +516,78 @@ func (s *state) begin(ctx context.Context, o txOptions) (*txState, error) {
 	return t, nil
 }
 
-// commit commits the transaction and gives back its connection. If the context
-// it began with has ended, it rolls back instead, as database/sql does. A
-// transaction from UseTx began elsewhere, and has neither.
-func (t *txState) commit() error {
+// joinCleanup returns err unchanged when the cleanup after it (a rollback, or
+// closing rows or a pool) succeeded, so a caller sees the error it was given,
+// and err == ErrX still holds (#426). Only a failed cleanup is joined to it.
+func joinCleanup(err, cleanup error) error {
+	if cleanup == nil {
+		return err
+	}
+
+	return errors.Join(err, cleanup)
+}
+
+// commit commits the transaction, gives back its connection, and then keeps
+// its changes in the tracker and runs its observers, even when an interceptor
+// panics after the commit. If the context it began with has ended, it rolls
+// back instead, as database/sql does. A transaction from UseTx began
+// elsewhere, and has neither.
+func (t *txState) commit(ctx context.Context) error {
+	defer func() {
+		if t.end == txCommitted {
+			t.committed(ctx)
+		}
+	}()
+
 	defer t.giveBack()
 
 	if t.ended() {
-		return errors.Join(t.ctx.Err(), t.rollback())
+		return joinCleanup(t.ctx.Err(), t.rollback(ctx))
 	}
 
-	return t.tx.Commit()
+	defer t.rollbackIfOpen()
+
+	return exec.Observe(
+		ctx,
+		t.interceptors,
+		t.detailed,
+		"COMMIT",
+		func(context.Context) error {
+			if err := t.ctx.Err(); err != nil {
+				t.end = txRolledBack
+
+				return joinCleanup(err, t.tx.Rollback())
+			}
+
+			err := t.tx.Commit()
+
+			t.end = txCommitted
+
+			if err != nil {
+				t.end = txRolledBack
+			}
+
+			return err
+		},
+	)
+}
+
+// txEnd is what the driver did with a transaction.
+type txEnd uint8
+
+const (
+	txOpen txEnd = iota
+	txCommitted
+	txRolledBack
+)
+
+// rollbackIfOpen rolls back a transaction the driver has not ended, as when an
+// interceptor panics before COMMIT or ROLLBACK runs.
+func (t *txState) rollbackIfOpen() {
+	if t.end == txOpen {
+		t.end = txRolledBack
+		_ = t.tx.Rollback()
+	}
 }
 
 // ended stops the rollback that waits for the context the transaction began
@@ -503,12 +611,37 @@ func (t *txState) ended() bool {
 
 // rollback rolls the transaction back and gives back its connection. A
 // transaction that is already over, as when its context ended, is not an error.
-func (t *txState) rollback() error {
+func (t *txState) rollback(ctx context.Context) error {
 	defer t.giveBack()
 
 	t.ended()
 
-	if err := t.tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+	if t.end != txOpen {
+		return nil
+	}
+
+	return t.rollbackNow(context.WithoutCancel(ctx))
+}
+
+// rollbackNow rolls back without checking the context watcher or returning the
+// connection. The watcher uses it itself, and rollback uses it after stopping
+// or waiting for the watcher.
+func (t *txState) rollbackNow(ctx context.Context) error {
+	defer t.rollbackIfOpen()
+
+	err := exec.Observe(
+		ctx,
+		t.interceptors,
+		t.detailed,
+		"ROLLBACK",
+		func(context.Context) error {
+			t.end = txRolledBack
+
+			return t.tx.Rollback()
+		},
+	)
+
+	if err != nil && !errors.Is(err, sql.ErrTxDone) {
 		return err
 	}
 
@@ -570,9 +703,7 @@ func (s *state) transactHooked(
 	// the connection; a write with none runs no loop, so it skips that copy.
 	run := exec.Wrap(
 		txExec{t, dialect.SyntaxOf(s.dialect).RetryEndsTx},
-		s.settings.interceptors,
-		false,
-		s.settings.detailed,
+		s.settings.running(false),
 	)
 
 	if hooked {
@@ -586,16 +717,14 @@ func (s *state) transactHooked(
 	if err := write(inner, run); err != nil {
 		t.abort(ctx)
 
-		return errors.Join(err, t.rollback())
+		return joinCleanup(err, t.rollback(ctx))
 	}
 
-	if err := t.commit(); err != nil {
+	if err := t.commit(ctx); err != nil {
 		t.abort(ctx)
 
 		return err
 	}
-
-	t.committed(ctx)
 
 	return nil
 }
@@ -636,7 +765,7 @@ func (s *state) savepoint(ctx context.Context, body func() error) error {
 	}
 
 	if err := body(); err != nil {
-		return errors.Join(err, s.rollbackSavepoint(ctx, sp))
+		return joinCleanup(err, s.rollbackSavepoint(ctx, sp))
 	}
 
 	return s.releaseSavepoint(ctx, sp)
@@ -646,9 +775,10 @@ func (s *state) savepoint(ctx context.Context, body func() error) error {
 // a write, which ends it when its body returns, or by Begin, whose context ends
 // it with Commit or Rollback. mark, waiting, and tracked are where the
 // transaction's tracker changes, observers, and tracked entries stood when it
-// opened.
+// opened. ctx is the context Begin opened it with, without its tracker claims.
 type savepointState struct {
 	name    string
+	ctx     context.Context
 	mark    int
 	waiting int
 	tracked int
@@ -718,17 +848,17 @@ func (e txExec) ExecContext(ctx context.Context, query string, args ...any) (sql
 		return nil, e.t.lost
 	}
 
-	result, err := e.t.tx.ExecContext(ctx, query, args...)
+	result, err := e.t.run.ExecContext(ctx, query, args...)
 
 	return result, e.check(ctx, err)
 }
 
-func (e txExec) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+func (e txExec) QueryContext(ctx context.Context, query string, args ...any) (exec.Rows, error) {
 	if e.t.lost != nil {
 		return nil, e.t.lost
 	}
 
-	rows, err := e.t.tx.QueryContext(ctx, query, args...)
+	rows, err := e.t.run.QueryContext(ctx, query, args...)
 
 	return rows, e.check(ctx, err)
 }
@@ -808,7 +938,7 @@ func (e savepointExec) QueryContext(
 	ctx context.Context,
 	query string,
 	args ...any,
-) (*sql.Rows, error) {
+) (exec.Rows, error) {
 	if e.sp.done {
 		return nil, ErrTxDone
 	}
@@ -837,16 +967,18 @@ func (t *txState) abort(ctx context.Context) {
 // conflict, up to n runs in all, waiting a little longer each time. f must be safe
 // to run again, so it should not change anything outside the database. The
 // rollback of a failed attempt forgets what it loaded or added, as every
-// rollback does, so the next attempt reads its rows afresh; what was tracked
-// before the transaction stays, with any change made to it, so f should load
-// what it changes. For this call
+// rollback does, so the next attempt reads its rows afresh. An entity tracked
+// before the transaction gets back the values it held when the failed attempt
+// began, so an edit f makes to it is made once, not once per attempt. For this
+// call
 // it replaces the policy of WithRetry, which the other options leave in force,
 // and f runs once for an n below 2.
 func Attempts(n int) TxOption { return func(o *txOptions) { o.attempts = max(n, 1) } }
 
 // Tx runs f in a transaction, passing a context of the same type bound to it.
 // The transaction commits if f returns nil, and rolls back if it returns an
-// error or panics. Inside a transaction, Tx uses a savepoint instead, so only
+// error or panics. When the rollback succeeds, f's error comes back unchanged;
+// the rollback's error is joined to it only if the rollback fails too. Inside a transaction, Tx uses a savepoint instead, so only
 // the inner part rolls back. There ReadOnly holds until the savepoint ends, and
 // returns ErrUnsupported on a database that cannot change it once a
 // transaction has begun; Isolation returns ErrNestedIsolation.
@@ -897,6 +1029,16 @@ func (c *Context) Tx[DB any](ctx context.Context, f func(tx *DB) error, options 
 	}
 
 	for attempt := 1; ; attempt++ {
+		// An entity tracked before the transaction keeps what f changes in it,
+		// so the values it holds are put back before a retry: kept, f run again
+		// added to them twice (#149). Only an attempt that can be retried needs
+		// them.
+		var held []heldEntity
+
+		if attempt < o.attempts {
+			held = hold(s.tracker)
+		}
+
 		// The rollback of a failed attempt forgets what it brought into the
 		// tracker, so f, run again, loads and adds afresh: kept, the next
 		// attempt would read the instances it changed, and insert what it
@@ -906,10 +1048,40 @@ func (c *Context) Tx[DB any](ctx context.Context, f func(tx *DB) error, options 
 			return err
 		}
 
+		for _, h := range held {
+			h.value.Set(h.was)
+		}
+
 		if waited := backoff(ctx, attempt); waited != nil {
 			return errors.Join(err, waited)
 		}
 	}
+}
+
+// heldEntity is a tracked entity's value as an attempt found it.
+type heldEntity struct {
+	value, was reflect.Value
+}
+
+// hold copies the value of each entity tracker holds, to put back before a
+// retry. A copy is shallow: a slice or map the entity holds is shared, so an
+// append to a slice is taken back, and a change to an element in place is not.
+func hold(tracker *track.Tracker) []heldEntity {
+	if tracker == nil {
+		return nil
+	}
+
+	entries := tracker.Entries()
+	held := make([]heldEntity, 0, len(entries))
+
+	for _, e := range entries {
+		value := reflect.NewAt(e.Model.Type, e.Entity).Elem()
+		was := reflect.New(e.Model.Type).Elem()
+		was.Set(value)
+		held = append(held, heldEntity{value, was})
+	}
+
+	return held
 }
 
 // backoff waits a little longer each attempt, with jitter, so that two conflicting
@@ -937,13 +1109,13 @@ func runTx[DB any](ctx context.Context, s *state, o txOptions, f func(tx *DB) er
 
 	db, err := bindState[DB](s.child(t))
 	if err != nil {
-		return errors.Join(err, t.rollback())
+		return joinCleanup(err, t.rollback(ctx))
 	}
 
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			t.abort(ctx)
-			_ = t.rollback()
+			_ = t.rollback(ctx)
 
 			panic(recovered)
 		}
@@ -952,24 +1124,22 @@ func runTx[DB any](ctx context.Context, s *state, o txOptions, f func(tx *DB) er
 	if err := f(db); err != nil {
 		t.abort(ctx)
 
-		return errors.Join(err, t.rollback())
+		return joinCleanup(err, t.rollback(ctx))
 	}
 
 	if t.lost != nil {
 		t.abort(ctx)
 
-		return errors.Join(t.lost, t.rollback())
+		return joinCleanup(t.lost, t.rollback(ctx))
 	}
 
 	t.done = true
 
-	if err := t.commit(); err != nil {
+	if err := t.commit(ctx); err != nil {
 		t.abort(ctx)
 
 		return err
 	}
-
-	t.committed(ctx)
 
 	return nil
 }
@@ -1012,7 +1182,7 @@ func Begin[DB any](ctx context.Context, db *DB, options ...TxOption) (*DB, error
 
 	tx, err := bindState[DB](s.child(t))
 	if err != nil {
-		return nil, errors.Join(err, t.rollback())
+		return nil, joinCleanup(err, t.rollback(ctx))
 	}
 
 	return tx, nil
@@ -1030,16 +1200,30 @@ func beginSavepoint[DB any](ctx context.Context, c *Context) (*DB, error) {
 		return nil, err
 	}
 
+	sp.ctx = withoutClaims{ctx}
+
 	child := *c.state
 	child.begun = sp
 	child.exec = savepointExec{c.state.exec, sp}
 
 	tx, err := bindState[DB](&child)
 	if err != nil {
-		return nil, errors.Join(err, child.rollbackSavepoint(ctx, sp))
+		return nil, joinCleanup(err, child.rollbackSavepoint(ctx, sp))
 	}
 
 	return tx, nil
+}
+
+// withoutClaims is a context.Context that hides the tracker claims of the context it
+// wraps, and passes its other values and its cancellation through.
+type withoutClaims struct{ context.Context }
+
+func (c withoutClaims) Value(key any) any {
+	if _, ok := key.(claimed); ok {
+		return nil
+	}
+
+	return c.Context.Value(key)
 }
 
 // UseTx returns a context bound to a transaction started outside ant, so that
@@ -1059,7 +1243,64 @@ func UseTx[DB any](db *DB, tx *sql.Tx) (*DB, error) {
 		return nil, ErrNotOpen
 	}
 
-	return bindState[DB](s.child(&txState{tx: tx, external: true}))
+	return bindState[DB](s.child(&txState{
+		ctx:      context.Background(),
+		tx:       tx,
+		run:      tx,
+		external: true,
+	}))
+}
+
+// Executor runs statements: what ant needs from a connection. A *sql.Tx is one,
+// and so is the transaction handle a framework gives other libraries.
+type Executor interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// errOwnerEnds refuses Commit and Rollback on a context from UseExecutor.
+var errOwnerEnds = fmt.Errorf(
+	"%w: a transaction joined with UseExecutor is ended by its owner",
+	ErrUnsupported,
+)
+
+// UseExecutor is UseTx for a transaction ant can only run statements in, through
+// a handle that runs each one in that transaction, such as the one a framework
+// gives libraries in its transaction callback. It behaves as UseTx: ant begins
+// and commits nothing, a Tx inside is a savepoint, and the caller ends the
+// transaction, so Commit and Rollback on the context return ErrUnsupported and
+// CurrentTx returns nil. A *sql.Tx joins as UseTx joins it. The pool and a
+// *sql.Conn are refused, since they would run each statement outside any
+// transaction: use the context itself, or UseConn (#370).
+func UseExecutor[DB any](db *DB, e Executor) (*DB, error) {
+	switch e := e.(type) {
+	case nil:
+		return nil, fmt.Errorf("%w: UseExecutor needs a transaction's handle", ErrUnsupported)
+	case *sql.Tx:
+		return UseTx(db, e)
+	case *sql.DB:
+		return nil, fmt.Errorf(
+			"%w: UseExecutor needs a transaction's handle, not the pool; use the context itself",
+			ErrUnsupported,
+		)
+	case *sql.Conn:
+		return nil, fmt.Errorf(
+			"%w: UseExecutor needs a transaction's handle, not a connection; use UseConn",
+			ErrUnsupported,
+		)
+	}
+
+	h, ok := any(db).(Handle)
+	if !ok {
+		return nil, ErrNoContext
+	}
+
+	s := h.context().state
+	if s == nil {
+		return nil, ErrNotOpen
+	}
+
+	return bindState[DB](s.child(&txState{ctx: context.Background(), run: e, external: true}))
 }
 
 // UseConn returns a context on one connection from database/sql, such as one
@@ -1080,14 +1321,20 @@ func UseConn[DB any](db *DB, conn *sql.Conn) (*DB, error) {
 	s := *parent
 	s.conn = conn
 	s.streams = newStreams(s.dialect)
-	s.exec = exec.Wrap(s.streams.guard(conn), s.settings.interceptors, false, s.settings.detailed)
+
+	s.exec = exec.Wrap(
+		s.streams.guard(exec.Conn(conn)),
+		s.settings.running(false),
+	)
+
 	s.replicas = nil
 
 	return bindState[DB](&s)
 }
 
 // CurrentTx returns the transaction a context is bound to, or nil. Pass it to
-// UseTx to share one transaction between contexts of different types.
+// UseTx to share one transaction between contexts of different types. A context
+// from UseExecutor has no *sql.Tx: pass its handle to UseExecutor again.
 func CurrentTx(h Handle) *sql.Tx {
 	if h == nil || h.context().state == nil || h.context().state.tx == nil {
 		return nil
@@ -1119,24 +1366,26 @@ func (c *Context) Commit() error {
 	}
 
 	if sp := c.state.begun; sp != nil {
-		return c.state.releaseSavepoint(context.Background(), sp)
+		return c.state.releaseSavepoint(context.WithoutCancel(sp.ctx), sp)
+	}
+
+	if t.tx == nil {
+		return errOwnerEnds
 	}
 
 	if t.lost != nil {
 		t.abort(context.Background())
 
-		return errors.Join(t.lost, t.rollback())
+		return joinCleanup(t.lost, t.rollback(t.ctx))
 	}
 
 	t.done = true
 
-	if err := t.commit(); err != nil {
+	if err := t.commit(t.ctx); err != nil {
 		t.abort(context.Background())
 
 		return err
 	}
-
-	t.committed(context.Background())
 
 	return nil
 }
@@ -1152,12 +1401,16 @@ func (c *Context) Rollback() error {
 	}
 
 	if sp := c.state.begun; sp != nil {
-		return c.state.rollbackSavepoint(context.Background(), sp)
+		return c.state.rollbackSavepoint(sp.ctx, sp)
+	}
+
+	if t.tx == nil {
+		return errOwnerEnds
 	}
 
 	t.abort(context.Background())
 
-	return t.rollback()
+	return t.rollback(t.ctx)
 }
 
 // Savepoint marks a point to return to with RollbackTo.

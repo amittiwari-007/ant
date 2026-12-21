@@ -21,7 +21,7 @@ The work keeps to these. A change that breaks one needs a decision.
 - Hooks, interceptors, and observers each have tests of their order.
 - Sensitive values never appear in default logs, which a test checks.
 - Tracing adds no dependency to the root package.
-- A model change produces SQL with no database connection, and that SQL applies cleanly on PostgreSQL, the database with migrations. `check` fails CI when the models and the snapshot differ. Replacing `migrate.Source` is covered by a test.
+- A model change produces SQL with no database connection, and that SQL applies cleanly on every database ant migrates. `check` fails CI when the models and the snapshot differ. Replacing `migrate.Source` is covered by a test.
 - The analyzer runs under `go vet -vettool`.
 - Fixtures and factories are used by ant's own integration suite.
 - Benchmarks are published and reproducible.
@@ -83,6 +83,7 @@ The work keeps to these. A change that breaks one needs a decision.
 - [ ] Table triggers declaration
   - Skipped: Triggers go in `migrations/code`, where they are plain SQL that the runner reapplies when the file changes. Declaring one in Go would only wrap the same SQL in a string, and `drift` could not compare it. `examples/ledger` in ant-examples does this.
 - [x] Mixins through embedded configuration: `ConfigureMixin(m *ant.Mixin)`
+- [x] A base struct's own `Configure` runs on every model that embeds it, so a key generator, column types and rules are said once
 - [x] Field validators: `b.Validate(&Users.Age, fn)`
 - [x] A failed rule names the field the client sent, by its JSON path including nested embedded paths, and `q.Check` runs the rules over stored rows: `ValidationError.Field`
 - [x] Built-in validators: package `validate`
@@ -125,6 +126,10 @@ The work keeps to these. A change that breaks one needs a decision.
 - [x] JSON columns: `ant.JSON[T]`
 - [x] JSON path conditions: `postgres.JSONText(&Users.Meta, "a", "b")`
 - [x] JSON contains and length conditions: `postgres.JSONContains`, `JSONHasKey`, `JSONLength`
+- [x] Typed probes into JSON columns: `ant.Eq(&Users.Meta.V.Address.City, "Riga")`, in conditions, ordering and projections on every database
+- [x] JSON conditions on every database: `ant.JSONContains`, `JSONHasKey`, `JSONHas`, `JSONLength`, `JSONText`
+- [ ] Index into an array or a map inside a JSON column through a probe: `&Users.Meta.V.Tags[0]`
+  - Skipped: a slice or map in the probe is nil, so its elements have no address to resolve, and allocating one would fix its length. `ant.JSONText` reads a key of a map, and `ant.JSONContains` asks for an element (decision 217).
 - [x] Update inside a JSON column: `postgres.JSONSet`
 - [x] Array columns on PostgreSQL: `postgres.Array[T]`
 - [x] PostgreSQL's own column types for standard Go types: `time.Duration` as `interval`, `net.IP` and `netip` as `inet` and `cidr`, `json.RawMessage` and maps as `jsonb`, `decimal.Decimal` as `numeric`, and plain slices as arrays
@@ -197,6 +202,7 @@ The work keeps to these. A change that breaks one needs a decision.
 - [x] Negated membership: `ant.NotIn`
 - [x] Range: `ant.Between(&Users.Age, 18, 65)`
 - [x] Pattern match: `ant.Like(&Posts.Title, "Draft%")`
+- [x] Literal match of a search term, with `%` and `_` matching themselves on every database: `ant.Contains`, `ant.StartsWith`, `ant.EndsWith`, and `IContains`, `IStartsWith`, `IEndsWith`
 - [x] Null checks: `ant.IsNull(&Users.Bio)`, `ant.IsNotNull`
 - [x] Nil pointer in `ant.Eq` renders `IS NULL`
 - [x] Logical grouping: `ant.And`, `ant.Or`, `ant.Not`
@@ -231,7 +237,7 @@ The work keeps to these. A change that breaks one needs a decision.
 - [x] Column-level projection API that prunes the `SELECT` list: `ant.Into`, `ant.IntoExpr`
 - [x] Omit columns: `q.Omit(&Users.Bio)`
 - [x] Distinct: `q.Distinct()`
-- [x] Aggregates: `q.Count(ctx)`, `ant.SumOf(ctx, q, &Posts.Views)`, `AvgOf`, `MinOf`, `MaxOf`
+- [x] Aggregates: `q.Count(ctx)`, `ant.SumOf(ctx, q, &Posts.Views)`, `AvgOf`, `MinOf`, `MaxOf`, and `CountOf` for the rows with a value
 - [x] Exists: `q.Exists(ctx)`, `q.DoesNotExist(ctx)`
 - [x] Single column values: `ant.Pluck(ctx, q, &Users.Name)`
 - [x] Group by: `q.GroupBy(&Posts.UserID)`, `ant.Then(g, &Posts.Kind)`, `q.GroupByExpr(e)`
@@ -292,7 +298,7 @@ The work keeps to these. A change that breaks one needs a decision.
 - [x] Bulk update: `q.Update(ctx, ant.Set(&Posts.Published, true))`
 - [x] Bulk delete: `q.Delete(ctx)`
 - [x] Rows affected returned from bulk operations
-- [x] Block update and delete with no condition: `ant.ErrNoCondition`, overridden by `q.Unfiltered()`
+- [x] Block update and delete with no condition: `ant.ErrNoCondition`, overridden by `q.AllRows()`
 - [x] Delete by primary key: `db.Users.DeleteByID(ctx, id)`
 - [x] Refresh a loaded entity: `db.Users.Reload(ctx, u)`
 - [x] Graph insert: `db.Users.Insert(ctx, alice)` inserts `alice.Posts`
@@ -327,7 +333,7 @@ The work keeps to these. A change that breaks one needs a decision.
 - [x] Replicate an entity without its key: `ant.Clone(user)`
 - [x] Automatic timestamps for `CreatedAt` and `UpdatedAt`
 - [x] Skip timestamps: `b.NoTimestamps()`
-- [x] Unix timestamp columns: `ant.UnixTime`
+- [x] Unix timestamp columns: `ant.UnixTime`, and `ant.UnixMilli` for milliseconds
 - [x] Soft deletes: `ant.DeletedAt` field
 - [x] Include deleted: `q.WithDeleted()`
 - [x] Only deleted: `q.OnlyDeleted()`
@@ -388,6 +394,7 @@ The work keeps to these. A change that breaks one needs a decision.
 - [x] Isolation levels: `ant.Isolation(sql.LevelSerializable)`, `ant.ReadOnly()`
 - [x] Automatic savepoint in `SaveChanges`
 - [x] Use an external `*sql.Tx`: `ant.UseTx(db, tx)`
+- [x] Join a framework's transaction handle that only runs statements: `ant.UseExecutor(db, handle)`
 - [x] Use an external `*sql.Conn`: `ant.UseConn(db, conn)`
 - [x] Share a transaction across contexts: `ant.CurrentTx` and `ant.UseTx`
 - [x] Read and write connections: `ant.WithReplicas(...)`
@@ -405,6 +412,7 @@ The work keeps to these. A change that breaks one needs a decision.
 
 - [x] Errors accumulated in builders and returned at terminal calls
 - [x] Sentinel errors: `ErrNotFound`, `ErrMultipleRows`, `ErrNotProbe`, `ErrWrongModel`, and others in `ant.go`
+- [x] A not-found error names the model and the key: `ant.NotFoundError`
 - [x] Global query filters: `b.Filter(name, fn)`
 - [x] Multiple named filters
 - [x] Disable filters: `q.IgnoreFilters(names...)`
@@ -415,7 +423,8 @@ The work keeps to these. A change that breaks one needs a decision.
   - Skipped: This is how Eloquent presets values on a new model. In Go it is a constructor function.
 - [x] Model hooks: optional `BeforeInsert`, `AfterInsert`, `BeforeUpdate`, `AfterUpdate`, `BeforeDelete`, `AfterDelete`, `AfterLoad`
 - [x] Hook context and error cancellation
-- [x] Validation hook: optional `Validate(ctx) error`, run on every insert and update
+- [x] Validation hook: optional `Validate(ctx) error`, run on every insert and update of entities, `InsertMany` and `UpdateMany` included
+- [x] Skip validation and keep the hooks: `ant.WithoutValidation(ctx)`
 - [x] Hook after eager loading: optional `AfterInclude`
 - [x] Skip hooks: `ant.WithoutHooks(ctx)`
 - [x] Observers: `ant.Observe(db, ant.Observer[User]{...})`
@@ -471,7 +480,9 @@ The model is defined in [decision 11](decisions/011-migration-model.md). The gui
 - [x] Team divergence detection for duplicate versions
 - [x] Reset local database: `migrate reset`
 - [x] Skip a migration through configuration
-- [x] Online index creation options: `.Concurrently()`
+- [x] Online index creation options: `.Concurrently()`, in a migration file of its own
+- [x] Limit how long a migration waits for a lock: `migrate up --lock-timeout`
+- [x] Warn about changes that keep a large table locked, on PostgreSQL
 - [ ] Instant column and DDL locking options on MySQL
   - Skipped: MySQL picks `INSTANT` or `INPLACE` itself where it can, and a migration that names an algorithm fails on a server that cannot use it. A hand-written migration can still add `ALGORITHM=INSTANT`.
 - [x] Seeding: `migrate.Seeder` and `go run ./cmd/migrate seed`
@@ -480,7 +491,8 @@ The model is defined in [decision 11](decisions/011-migration-model.md). The gui
 - [x] Data migrations in Go: `migrate.Register(version, fn)`
 - [x] Export generated SQL for use with other tools: `migrate script --plain`
 - [x] Rename without losing data: `diff --rename users.name=title`, an enum value too (`status.banned=blocked`), or a prompt in a terminal
-- [x] Fill existing rows when adding a `NOT NULL` column
+- [x] Remove or reorder the values of a PostgreSQL enum, by making its type again
+- [x] Fill existing rows when adding a `NOT NULL` column, or making one `NOT NULL` with a default
 - [x] Start from an existing database: `migrate adopt`, `migrate baseline`
 - [x] Accept the models with no migration: `migrate snapshot`
 - [x] Replaceable SQL generation: `migrate.Config{Render: fn}`
@@ -506,6 +518,7 @@ The model is defined in [decision 11](decisions/011-migration-model.md). The gui
 - [x] Dialect type mapping: each dialect's `schema.Types` ([decision 196](decisions/196-column-types-per-database.md))
 - [x] Database error classification: `ant.IsUniqueViolation`, `IsForeignKeyViolation`, `IsNotNullViolation`, `IsCheckViolation`, `IsRetryable`
 - [x] What an error means to a caller, for a handler's status: `ant.KindOf`
+- [x] Which constraint a write broke: `ant.ConstraintName`, `ant.ConstraintColumns`
 - [x] Dialect capability flags with clear errors: `dialect.Supports`, `ant.ErrUnsupported`
 - [x] Third-party dialects: public `Dialect` and statement AST
   - The AST moved from `internal/qb` to the public `qb` package, so a dialect outside this module can render it. The [compatibility policy](https://skudra.net/reference/compatibility) keeps it outside the stability promise until such a dialect exists.
@@ -547,12 +560,15 @@ The model is defined in [decision 11](decisions/011-migration-model.md). The gui
 - [x] Warn on cartesian explosion
   - Through `ant.WithDiagnostics`.
 - [x] Warn on N+1 patterns from repeated statements
-  - `RepeatLimit` in `ant.WithDiagnostics`.
+  - `RepeatLimit` in `ant.WithDiagnostics`, which counts reads only and is 10 when not set.
 - [x] Detailed query errors with SQL context: `ant.WithDetailedErrors`, `ant.FailedSQL`
 - [x] Execution plan helper: `q.Explain(ctx)`
 - [x] `go vet` analyzer that flags non-probe field pointers: module `tools/antvet`
 - [x] Analyzer check for probes from the wrong model
 - [x] Analyzer check for mismatched `Find` key types
+- [ ] Analyzer check of raw SQL against the models (#522)
+  - Skipped: raw SQL is for what ant does not model, so the models are no measure of it; the database is. It was built for PostgreSQL `SELECT`s and removed before a release. Decision 234 says why.
+- [x] Analyzer in golangci-lint, the editor and CI: `tools/antvet/plugin`, `tools/antvet/action.yml`
 - [x] Fixtures in `anttest`: `anttest.Load(t, db, fs)`
 - [x] Factories in `anttest`: `anttest.Factory[T]`
 - [x] Factory states and overrides
@@ -562,6 +578,7 @@ The model is defined in [decision 11](decisions/011-migration-model.md). The gui
 - [x] Factory build and create
 - [x] Factory callbacks
 - [x] Transactional test isolation: `anttest.Isolate(t, db)`
+- [x] N+1 reads and cartesian joins fail a test: `anttest.Isolate`, through `ant.Diagnose`
 - [x] Testing guide: [testing](https://skudra.net/testing)
 - [ ] Reverse engineering structs from a database: `migrate scaffold`
   - Skipped: Owner decision. A database does not say which integer is an enum, what a relation should be called, or what belongs together, so the output needs reading line by line anyway. Instead, [adopting a database](https://skudra.net/migrations/adopting) gives an AI assistant a prompt, and `drift` checks the result until nothing differs.

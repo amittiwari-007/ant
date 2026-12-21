@@ -42,12 +42,15 @@ func (f *Field) DriverOnly() bool { return f.driverOnly }
 //     a PostgreSQL interval, as well as from a count of nanoseconds;
 //   - net.IP, *net.IP and sql.Null[net.IP], from the text of an inet or cidr, as
 //     well as from its bytes;
-//   - a named byte slice, such as json.RawMessage, from NULL, which leaves it
-//     nil as it does a []byte, and from text;
+//   - a named byte slice, such as json.RawMessage, a pointer to one and
+//     sql.Null of one, from NULL, which leaves the slice nil as it does a
+//     []byte, and from text, as SQL Server gives an nvarchar column;
 //   - a float64, *float64 or sql.Null[float64], from the text of an interval, as
 //     its nanoseconds, as AVG of an interval column gives one;
 //   - a map with string keys, from JSON, its numbers in interfaces as
-//     json.Number, as ant.JSON reads them.
+//     json.Number, as ant.JSON reads them;
+//   - a named bool, a pointer to one and sql.Null of one, from the int64 MySQL,
+//     MariaDB and SQLite return for a boolean column.
 func ReaderFor(t reflect.Type) func(unsafe.Pointer) any {
 	if read, ok := readers[t]; ok {
 		return read
@@ -58,11 +61,36 @@ func ReaderFor(t reflect.Type) func(unsafe.Pointer) any {
 		return func(p unsafe.Pointer) any { return &bytesDest{t: t, p: p} }
 	case t.Kind() == reflect.Pointer && namedBytes(t.Elem()):
 		return func(p unsafe.Pointer) any { return &bytesPointerDest{t: t.Elem(), p: p} }
+	case nullOf(t, namedBytes):
+		return func(p unsafe.Pointer) any { return &bytesNullDest{t: t.Field(0).Type, p: p} }
 	case jsonMap(t):
 		return func(p unsafe.Pointer) any { return &mapDest{t: t, p: p} }
+	case namedBool(t):
+		return func(p unsafe.Pointer) any { return (*bool)(p) }
+	case t.Kind() == reflect.Pointer && namedBool(t.Elem()):
+		return func(p unsafe.Pointer) any { return (**bool)(p) }
+	case nullOf(t, namedBool):
+		return func(p unsafe.Pointer) any { return (*sql.Null[bool])(p) }
 	}
 
 	return nil
+}
+
+// nullOf reports whether t is sql.Null of a type that held accepts. One of a
+// named bool is laid out as an sql.Null[bool], and one of a named byte slice as
+// an sql.Null[[]byte].
+func nullOf(t reflect.Type, held func(reflect.Type) bool) bool {
+	return t.PkgPath() == "database/sql" && strings.HasPrefix(t.Name(), "Null[") &&
+		held(t.Field(0).Type)
+}
+
+// namedBool reports whether t is a named bool, such as type Active bool. It is
+// laid out as a bool, so it is read as one: database/sql converts a bool from
+// the int64 MySQL, MariaDB and SQLite return for a boolean column, but not a
+// named bool. A type that scans itself does what it says.
+func namedBool(t reflect.Type) bool {
+	return t.Kind() == reflect.Bool && t != boolType &&
+		!reflect.PointerTo(t).Implements(scannerType)
 }
 
 var readers = map[reflect.Type]func(unsafe.Pointer) any{
@@ -123,6 +151,7 @@ var readers = map[reflect.Type]func(unsafe.Pointer) any{
 }
 
 var (
+	boolType     = reflect.TypeFor[bool]()
 	bytesType    = reflect.TypeFor[[]byte]()
 	rawBytesType = reflect.TypeFor[sql.RawBytes]()
 )
@@ -538,6 +567,26 @@ func (d *bytesPointerDest) Scan(src any) error {
 	}
 
 	*(*unsafe.Pointer)(d.p) = v.UnsafePointer()
+
+	return nil
+}
+
+// bytesNullDest reads an sql.Null at p of a named byte slice of type t.
+type bytesNullDest struct {
+	t reflect.Type
+	p unsafe.Pointer
+}
+
+// Scan implements sql.Scanner.
+func (d *bytesNullDest) Scan(src any) error {
+	dst := (*sql.Null[[]byte])(d.p)
+	*dst = sql.Null[[]byte]{}
+
+	if err := (&bytesDest{t: d.t, p: unsafe.Pointer(&dst.V)}).Scan(src); err != nil {
+		return err
+	}
+
+	dst.Valid = src != nil
 
 	return nil
 }
